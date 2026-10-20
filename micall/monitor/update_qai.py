@@ -12,6 +12,7 @@
 # - Always creates done_qai_upload flag, even when coverage_scores.csv is missing
 
 import csv
+import hashlib
 import typing
 from argparse import SUPPRESS
 from collections import defaultdict
@@ -512,14 +513,71 @@ def upload_proviral_tables(session: Session, result_folder: Path, run: Run) -> N
                 len(rows), run['id'])
 
 
+def _cfeproviral_upload_row(row: Dict[str, str], run_id: str,
+                            row_number: int) -> Dict[str, str]:
+    """Convert CFEProviral's real CSV into a nucleotide-free QAI record.
+
+    CFEProviral derives MyVerdict from CFEIntact: holistic.csv 'intact' or
+    the highest-priority defect code in defects.csv (utils.py's
+    CFEINTACT_ERRORS_TABLE). Every other gene/region column in the precursor
+    CSV is a NUCLEOTIDE SEQUENCE, not a separate verdict. Never upload them.
+
+    'sequence' is also a nucleotide string, NOT a contig identifier. Derive a
+    stable, short, per-run/per-sample opaque row key rather than sending DNA
+    to an HTTP service which exposes result identifiers on its read APIs.
+    The digest is not a biological annotation; it is an idempotency key only.
+    The original nucleotide contents cannot be recovered from the identifier.
+    """
+    sample = row.get('sample') or ''
+    sequence = row.get('sequence') or ''
+    # Include the sample and run as a namespace so identical genomes in
+    # different samples do not accidentally share identifiers. The row number
+    # matters only if the source sequence is absent: there is no biological
+    # identifier left that can distinguish such rows.
+    identifier_source = (run_id, sample, sequence) if sequence else (
+        run_id, sample, 'missing-sequence', str(row_number))
+    identifier = hashlib.sha256(
+        '\0'.join(identifier_source).encode('utf-8')
+    ).hexdigest()[:24]
+
+    main_defect = (row.get('MyVerdict') or '').strip()
+    verdict = ('Intact' if main_defect == 'Intact'
+               else 'Defective' if main_defect else '')
+
+    safe_row = {
+        'lab_miseq_run_id': run_id,
+        'sample': sample,
+        'sequence': 'contig-' + identifier,
+        'verdict': verdict,
+    }
+    if main_defect and main_defect != 'Intact':
+        safe_row['main_defect'] = main_defect
+
+    # Names and versions are plain metadata, not nucleotide region columns.
+    # Keep the actual field names so QAI can persist what the pipeline sent.
+    for key in ('cfeproviral_version', 'cfeintact_version', 'micall_version'):
+        if row.get(key):
+            safe_row[key] = row[key]
+    return safe_row
+
+
 def upload_proviral_csv(session: Session, run_id: str, csv_path: Path, endpoint: str) -> List[object]:
     responses: List[object] = []
     with open(csv_path, newline='') as csvfile:
         reader = csv.DictReader(csvfile)
-        for row in reader:
-            row['lab_miseq_run_id'] = run_id
+        for row_number, row in enumerate(reader):
+            if 'MyVerdict' in reader.fieldnames:
+                # Real CFEProviral wire format. Drop *all* raw nucleotide
+                # columns before the JSON request is even constructed.
+                upload_row = _cfeproviral_upload_row(row, run_id, row_number)
+            else:
+                # Earlier deployments/standalone tests used a four-key legacy
+                # format (verdict + 25 opaque segment strings). Keep that path
+                # while QAI accepts it; don't use it for the real CSV.
+                upload_row = dict(row)
+                upload_row['lab_miseq_run_id'] = run_id
             response = retry_operation(
-                lambda: session.post_json(endpoint, row),
+                lambda: session.post_json(endpoint, upload_row),
                 f"Posting proviral data to {endpoint}"
             )
             responses.append(response)

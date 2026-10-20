@@ -297,3 +297,58 @@ def test_upload_proviral_csv_stops_at_the_first_refused_row(tmp_path):
         upload_proviral_csv(session, '42', folder / 'table_precursor.csv',
                             '/proviral/create')
     assert session.post.call_count == 2, 'the third row is never attempted'
+
+
+def test_real_cfeproviral_csv_uploads_whole_genome_calls_without_nucleotides(tmp_path):
+    """Real CFEProviral schema: MyVerdict is the main CFEIntact defect.
+
+    The sequence and each region are nucleotide strings, NOT intactness calls.
+    None of these raw strings may be posted into QAI's public read-side schema.
+    """
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    whole_genome = 'ACGT' * 500
+    gag = 'GATTACA' * 80
+    (folder / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict,gag,pol,cfeproviral_version,cfeintact_version,micall_version\n'
+        + f'sample-1,{whole_genome},APOBECHypermutation,{gag},CTAA,2.5.3,1.26.0,v7.18.1\n'
+        + f'sample-2,{whole_genome},Intact,{gag},CTAA,2.5.3,1.26.0,v7.18.1\n'
+    )
+    session = make_session(200)
+    upload_proviral_tables(session, tmp_path, {'id': '42'})
+    rows = posted_rows(session)
+    assert len(rows) == 2
+    assert rows[0]['verdict'] == 'Defective'
+    assert rows[0]['main_defect'] == 'APOBECHypermutation'
+    assert rows[1]['verdict'] == 'Intact'
+    assert rows[1].get('main_defect') in (None, '')
+    assert all(r['sample'] == f'sample-{i + 1}' for i, r in enumerate(rows))
+    assert all(r['sequence'].startswith('contig-') for r in rows)
+    assert all(r['lab_miseq_run_id'] == '42' for r in rows)
+    assert all(r['cfeproviral_version'] == '2.5.3' and
+               r['cfeintact_version'] == '1.26.0' and
+               r['micall_version'] == 'v7.18.1' for r in rows)
+    assert rows[0]['sequence'] != rows[1]['sequence']
+    assert not any(whole_genome in json.dumps(r) or gag in json.dumps(r)
+                   for r in rows)
+    assert all('gag' not in r and 'pol' not in r and
+               'MyVerdict' not in r for r in rows)
+    # The label is reproducible across retries of the same run, sample, DNA.
+    session2 = make_session(200)
+    upload_proviral_tables(session2, tmp_path, {'id': '42'})
+    assert posted_rows(session2) == rows
+
+
+def test_unknown_cfeproviral_verdict_is_not_invented_as_intact(tmp_path):
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict,gag\n'
+        'sample-1,ATGCA,,ATGCA\n'
+    )
+    session = make_session(200)
+    upload_proviral_tables(session, tmp_path, {'id': '42'})
+    row = posted_rows(session)[0]
+    assert row['verdict'] == ''
+    assert row.get('main_defect') in (None, '')
+    assert 'ATGCA' not in json.dumps(row)
