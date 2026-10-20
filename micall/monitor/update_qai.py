@@ -506,6 +506,20 @@ def upload_proviral_tables(session: Session, result_folder: Path, run: Run) -> N
     """
     proviral_file: Path = proviral_result_file(result_folder)
     rows = upload_proviral_csv(session, run['id'], proviral_file, '/proviral/create')
+    # A stored row is not an upload completion: only MiCall knows the expected
+    # count. Declare it after every row was acknowledged, including zero rows.
+    # QAI can then derive complete/partial/incomplete from its actual counters.
+    completion = retry_operation(
+        lambda: session.post_json('/proviral/complete', {
+            'lab_miseq_run_id': run['id'],
+            'rows_expected': len(rows),
+        }),
+        'Recording Proviral upload completion'
+    )
+    if isinstance(completion, dict) and completion.get('import_state') not in (None, 'complete'):
+        raise qai_helper.QaiRequestRejected(
+            'QAI did not record the Proviral upload as complete'
+        )
     # The response bodies are counted rather than accumulated and discarded.
     # The old code built a list per row and dropped it on the floor, and then
     # logged success unconditionally, so a run could be reported as uploaded

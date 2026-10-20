@@ -173,10 +173,19 @@ def test_the_proviral_file_is_table_precursor_only():
 
 
 def posted_rows(session):
-    """The JSON bodies this Session posted, in order."""
+    """The actual result rows sent to /proviral/create (not completion)."""
     return [json.loads(call.kwargs['data'])
             for call in session.post.call_args_list
-            if call.kwargs.get('data')]
+            if call.kwargs.get('data') and
+            call.args[0].endswith('/proviral/create')]
+
+
+def posted_completions(session):
+    """Declared post-upload counts, deliberately separate from result rows."""
+    return [json.loads(call.kwargs['data'])
+            for call in session.post.call_args_list
+            if call.kwargs.get('data') and
+            call.args[0].endswith('/proviral/complete')]
 
 
 def posted_paths(session):
@@ -235,7 +244,7 @@ def test_upload_proviral_tables_posts_only_to_the_real_endpoint(tmp_path):
     run = {'id': '42'}
     upload_proviral_tables(session, tmp_path, run)
     assert [p.removeprefix('http://qai.example') for p in posted_paths(session)] \
-        == ['/proviral/create']
+        == ['/proviral/create', '/proviral/complete']
 
 
 def test_upload_injects_the_run_id_into_every_row(tmp_path):
@@ -400,3 +409,44 @@ def test_renamed_real_csv_versions_without_myverdict_are_refused(tmp_path):
     with pytest.raises(ValueError, match='missing MyVerdict'):
         upload_proviral_tables(session, tmp_path, {'id': '42'})
     assert not session.post.called
+
+
+def test_proviral_completion_posts_exact_row_count_after_success(tmp_path):
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict,gag\n'
+        'sample-a,ATGCATGC,Intact,ATGC\n'
+        'sample-b,ACGTACGT,LongDeletion,ACGT\n'
+    )
+    session = make_session(200)
+    upload_proviral_tables(session, tmp_path, {'id': '42'})
+    assert posted_paths(session)[-1].endswith('/proviral/complete')
+    assert posted_completions(session) == [{'lab_miseq_run_id': '42', 'rows_expected': 2}]
+    assert len(posted_rows(session)) == 2
+
+
+def test_proviral_completion_is_sent_for_empty_table(tmp_path):
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict,gag\n')
+    session = make_session(200)
+    upload_proviral_tables(session, tmp_path, {'id': '42'})
+    assert [p.removeprefix('http://qai.example') for p in posted_paths(session)] == ['/proviral/complete']
+    assert posted_completions(session) == [{'lab_miseq_run_id': '42', 'rows_expected': 0}]
+
+
+def test_completion_not_sent_when_an_upload_row_is_refused(tmp_path):
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict,gag\n'
+        'sample-a,ACGTACGT,Intact,ACGT\n'
+        'sample-b,ACGTACGT,LongDeletion,ACGT\n'
+    )
+    session = make_session(200)
+    session.post.side_effect = [_response(200), _response(422)]
+    with pytest.raises(QaiRequestRejected):
+        upload_proviral_tables(session, tmp_path, {'id': '42'})
+    assert [p.removeprefix('http://qai.example') for p in posted_paths(session)] == ['/proviral/create', '/proviral/create']
