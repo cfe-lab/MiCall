@@ -13,6 +13,7 @@
 
 import csv
 import hashlib
+import re
 import typing
 from argparse import SUPPRESS
 from collections import defaultdict
@@ -530,14 +531,11 @@ def _cfeproviral_upload_row(row: Dict[str, str], run_id: str,
     """
     sample = row.get('sample') or ''
     sequence = row.get('sequence') or ''
-    # Include the sample and run as a namespace so identical genomes in
-    # different samples do not accidentally share identifiers. The row number
-    # matters only if the source sequence is absent: there is no biological
-    # identifier left that can distinguish such rows.
-    identifier_source = (run_id, sample, sequence) if sequence else (
-        run_id, sample, 'missing-sequence', str(row_number))
+    # Contig identity must survive a rerun with different nucleotide bases.
+    # There is no stable contig ID in CFEProviral output, so use the ordinal
+    # WITHIN a sample (not global row order and not raw DNA).
     identifier = hashlib.sha256(
-        '\0'.join(identifier_source).encode('utf-8')
+        '\0'.join((run_id, sample, str(row_number))).encode('utf-8')
     ).hexdigest()[:24]
 
     main_defect = (row.get('MyVerdict') or '').strip()
@@ -565,15 +563,30 @@ def upload_proviral_csv(session: Session, run_id: str, csv_path: Path, endpoint:
     responses: List[object] = []
     with open(csv_path, newline='') as csvfile:
         reader = csv.DictReader(csvfile)
-        for row_number, row in enumerate(reader):
+        sample_ordinals: Dict[str, int] = defaultdict(int)
+        for row in reader:
             if 'MyVerdict' in reader.fieldnames:
                 # Real CFEProviral wire format. Drop *all* raw nucleotide
                 # columns before the JSON request is even constructed.
-                upload_row = _cfeproviral_upload_row(row, run_id, row_number)
+                sample = row.get('sample') or ''
+                sample_ordinal = sample_ordinals[sample]
+                sample_ordinals[sample] += 1
+                upload_row = _cfeproviral_upload_row(row, run_id, sample_ordinal)
             else:
                 # Earlier deployments/standalone tests used a four-key legacy
                 # format (verdict + 25 opaque segment strings). Keep that path
                 # while QAI accepts it; don't use it for the real CSV.
+                # A partially renamed real CSV must not fall through into
+                # a legacy byte-for-byte POST of full nucleotide sequences.
+                if any(k in row for k in ('cfeproviral_version', 'cfeintact_version')):
+                    raise ValueError('Unrecognized Proviral CSV: missing MyVerdict')
+                if 'verdict' not in row:
+                    raise ValueError('Unrecognized Proviral CSV: missing verdict')
+                if (len(row.get('sequence') or '') > 150 or
+                    any(re.fullmatch(r'[ACGTRYSWKMBDHVN-]{12,}', value or '', re.I)
+                        for key, value in row.items()
+                        if key not in ('lab_miseq_run_id', 'sample', 'verdict'))):
+                    raise ValueError('Proviral row contains nucleotide sequence, refusing upload')
                 upload_row = dict(row)
                 upload_row['lab_miseq_run_id'] = run_id
             response = retry_operation(

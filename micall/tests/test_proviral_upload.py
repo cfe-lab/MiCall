@@ -352,3 +352,51 @@ def test_unknown_cfeproviral_verdict_is_not_invented_as_intact(tmp_path):
     assert row['verdict'] == ''
     assert row.get('main_defect') in (None, '')
     assert 'ATGCA' not in json.dumps(row)
+
+
+def test_renamed_real_csv_without_myverdict_must_not_upload_dna(tmp_path):
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(
+        'sample,sequence,verdict,gag,pol\n'
+        f'sample-1,{"ACGT" * 100},Defective,{"ACGT" * 60},CTAA\n'
+    )
+    session = make_session(200)
+    with pytest.raises(ValueError, match='nucleotide'):
+        upload_proviral_tables(session, tmp_path, {'id': '42'})
+    assert not session.post.called
+
+
+def test_real_csv_idempotency_is_stable_on_assembly_rerun(tmp_path):
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    path = folder / 'table_precursor.csv'
+
+    def payload(seq1, seq2):
+        path.write_text(
+            'sample,sequence,MyVerdict,gag\n'
+            f'sample-1,{seq1},APOBECHypermutation,{seq1}\n'
+            f'sample-1,{seq2},LongDeletion,{seq2}\n'
+        )
+        sess = make_session(200)
+        upload_proviral_tables(sess, tmp_path, {'id': '42'})
+        return posted_rows(sess)
+
+    first = payload('ACGT' * 100, 'TTGA' * 100)
+    second = payload('GGAC' * 100, 'ATTA' * 100)
+    assert [r['sequence'] for r in first] == [r['sequence'] for r in second]
+    assert first[0]['sequence'] != first[1]['sequence']
+    assert [r['main_defect'] for r in first] == [r['main_defect'] for r in second]
+
+
+def test_renamed_real_csv_versions_without_myverdict_are_refused(tmp_path):
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(
+        'sample,sequence,verdict,cfeproviral_version\n'
+        'sample-1,contig-1,Intact,2.5.3\n'
+    )
+    session = make_session(200)
+    with pytest.raises(ValueError, match='missing MyVerdict'):
+        upload_proviral_tables(session, tmp_path, {'id': '42'})
+    assert not session.post.called
