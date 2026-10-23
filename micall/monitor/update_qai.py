@@ -505,13 +505,17 @@ def upload_proviral_tables(session: Session, result_folder: Path, run: Run) -> N
     duplicating a result.
     """
     proviral_file: Path = proviral_result_file(result_folder)
-    rows = upload_proviral_csv(session, run['id'], proviral_file, '/proviral/create')
+    # QAI's real JSON response uses an integer run id; older test fixtures use
+    # a string. Normalize at the boundary for the opaque contig hash as well as
+    # both write requests, so the same run yields identical replay keys.
+    run_id = str(run['id'])
+    rows = upload_proviral_csv(session, run_id, proviral_file, '/proviral/create')
     # A stored row is not an upload completion: only MiCall knows the expected
     # count. Declare it after every row was acknowledged, including zero rows.
     # QAI can then derive complete/partial/incomplete from its actual counters.
     completion = retry_operation(
         lambda: session.post_json('/proviral/complete', {
-            'lab_miseq_run_id': run['id'],
+            'lab_miseq_run_id': run_id,
             'rows_expected': len(rows),
         }),
         'Recording Proviral upload completion'

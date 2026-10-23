@@ -308,6 +308,38 @@ def test_upload_proviral_csv_stops_at_the_first_refused_row(tmp_path):
     assert session.post.call_count == 2, 'the third row is never attempted'
 
 
+def test_qai_integer_run_id_uses_stable_keys_and_completes(tmp_path):
+    # GET /lab_miseq_runs returns an integer id, unlike older string fixtures.
+    # Both representations must upload identically and never fail in hashing.
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict,gag\n'
+        'sample-a,ACGTACGT,APOBECHypermutation,ACGT\n'
+        'sample-a,TTGATTGA,Intact,TTGA\n'
+    )
+    integer_session = make_session(200)
+    upload_proviral_tables(integer_session, tmp_path, {'id': 42})
+    string_session = make_session(200)
+    upload_proviral_tables(string_session, tmp_path, {'id': '42'})
+
+    integer_rows = posted_rows(integer_session)
+    assert integer_rows == posted_rows(string_session)
+    assert [r['verdict'] for r in integer_rows] == ['Defective', 'Intact']
+    assert [r.get('main_defect') for r in integer_rows] == [
+        'APOBECHypermutation', None
+    ]
+    assert all(r['lab_miseq_run_id'] == '42' for r in integer_rows)
+    assert all(r['sequence'].startswith('contig-') for r in integer_rows)
+    assert integer_rows[0]['sequence'] != integer_rows[1]['sequence']
+    assert all('ACGTACGT' not in json.dumps(r) and
+               'TTGATTGA' not in json.dumps(r) for r in integer_rows)
+    assert posted_completions(integer_session) == [
+        {'lab_miseq_run_id': '42', 'rows_expected': 2}
+    ]
+    assert posted_completions(integer_session) == posted_completions(string_session)
+
+
 def test_real_cfeproviral_csv_uploads_whole_genome_calls_without_nucleotides(tmp_path):
     """Real CFEProviral schema: MyVerdict is the main CFEIntact defect.
 
