@@ -310,13 +310,13 @@ def test_upload_proviral_csv_stops_at_the_first_refused_row(tmp_path):
 
 def test_qai_integer_run_id_uses_stable_keys_and_completes(tmp_path):
     # GET /lab_miseq_runs returns an integer id, unlike older string fixtures.
-    # Both representations must upload identically and never fail in hashing.
+    # Both representations must upload the same nameless sample summaries.
     folder = tmp_path / 'proviral'
     folder.mkdir()
     (folder / 'table_precursor.csv').write_text(
         'sample,sequence,MyVerdict,gag\n'
         'sample-a,ACGTACGT,APOBECHypermutation,ACGT\n'
-        'sample-a,TTGATTGA,Intact,TTGA\n'
+        'sample-b,TTGATTGA,Intact,TTGA\n'
     )
     integer_session = make_session(200)
     upload_proviral_tables(integer_session, tmp_path, {'id': 42})
@@ -330,8 +330,8 @@ def test_qai_integer_run_id_uses_stable_keys_and_completes(tmp_path):
         'APOBECHypermutation', None
     ]
     assert all(r['lab_miseq_run_id'] == '42' for r in integer_rows)
-    assert all(r['sequence'].startswith('contig-') for r in integer_rows)
-    assert integer_rows[0]['sequence'] != integer_rows[1]['sequence']
+    assert all('sequence' not in r and r['record_type'] == 'sample_summary'
+               for r in integer_rows)
     assert all('ACGTACGT' not in json.dumps(r) and
                'TTGATTGA' not in json.dumps(r) for r in integer_rows)
     assert posted_completions(integer_session) == [
@@ -364,17 +364,17 @@ def test_real_cfeproviral_csv_uploads_whole_genome_calls_without_nucleotides(tmp
     assert rows[1]['verdict'] == 'Intact'
     assert rows[1].get('main_defect') in (None, '')
     assert all(r['sample'] == f'sample-{i + 1}' for i, r in enumerate(rows))
-    assert all(r['sequence'].startswith('contig-') for r in rows)
+    assert all('sequence' not in r and r['record_type'] == 'sample_summary'
+               for r in rows)
     assert all(r['lab_miseq_run_id'] == '42' for r in rows)
     assert all(r['cfeproviral_version'] == '2.5.3' and
                r['cfeintact_version'] == '1.26.0' and
                r['micall_version'] == 'v7.18.1' for r in rows)
-    assert rows[0]['sequence'] != rows[1]['sequence']
     assert not any(whole_genome in json.dumps(r) or gag in json.dumps(r)
                    for r in rows)
     assert all('gag' not in r and 'pol' not in r and
                'MyVerdict' not in r for r in rows)
-    # The label is reproducible across retries of the same run, sample, DNA.
+    # Replays have the same summary key even when the pipeline changes DNA.
     session2 = make_session(200)
     upload_proviral_tables(session2, tmp_path, {'id': '42'})
     assert posted_rows(session2) == rows
@@ -408,26 +408,118 @@ def test_renamed_real_csv_without_myverdict_must_not_upload_dna(tmp_path):
     assert not session.post.called
 
 
-def test_real_csv_idempotency_is_stable_on_assembly_rerun(tmp_path):
+def test_real_csv_idempotency_does_not_depend_on_assembly_sequence(tmp_path):
     folder = tmp_path / 'proviral'
     folder.mkdir()
     path = folder / 'table_precursor.csv'
 
-    def payload(seq1, seq2):
+    def payload(seq):
         path.write_text(
             'sample,sequence,MyVerdict,gag\n'
-            f'sample-1,{seq1},APOBECHypermutation,{seq1}\n'
-            f'sample-1,{seq2},LongDeletion,{seq2}\n'
+            f'sample-1,{seq},APOBECHypermutation,{seq}\n'
         )
         sess = make_session(200)
         upload_proviral_tables(sess, tmp_path, {'id': '42'})
         return posted_rows(sess)
 
-    first = payload('ACGT' * 100, 'TTGA' * 100)
-    second = payload('GGAC' * 100, 'ATTA' * 100)
-    assert [r['sequence'] for r in first] == [r['sequence'] for r in second]
-    assert first[0]['sequence'] != first[1]['sequence']
-    assert [r['main_defect'] for r in first] == [r['main_defect'] for r in second]
+    first = payload('ACGT' * 100)
+    second = payload('GGAC' * 100)
+    assert first == second
+    assert first[0]['record_type'] == 'sample_summary'
+    assert 'sequence' not in first[0]
+
+
+def test_malformed_real_header_and_empty_sample_are_refused_before_writing(tmp_path):
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    path = folder / 'table_precursor.csv'
+    session = make_session(200)
+
+    path.write_text('sample,MyVerdict\nS1,Intact\n')
+    with pytest.raises(ValueError, match='sample and sequence columns'):
+        upload_proviral_tables(session, tmp_path, {'id': 42})
+    assert not session.post.called
+
+    path.write_text('sample,sequence,MyVerdict\nS1,ACGT,Intact\n,TTTT,Intact\n')
+    with pytest.raises(ValueError, match='empty sample name'):
+        upload_proviral_tables(session, tmp_path, {'id': 42})
+    assert not session.post.called
+
+
+def test_real_csv_duplicate_sample_refused_before_any_post(tmp_path):
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict\n'
+        'S1,ACGT,Intact\n'
+        'S1,TGCA,LongDeletion\n'
+    )
+    session = make_session(200)
+    with pytest.raises(ValueError, match='Repeated sample'):
+        upload_proviral_tables(session, tmp_path, {'id': 42})
+    assert not session.post.called
+
+
+def test_assembly_contig_count_and_lengths_are_not_selected_sequence_length(tmp_path):
+    proviral = tmp_path / 'proviral'
+    proviral.mkdir()
+    (proviral / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict\n'
+        'S1,ACGTACGT,Intact\n'
+        'S2,GGGGGGGG,LongDeletion\n'
+        'S3,AAAAAAA,Intact\n'
+    )
+    denovo = tmp_path / 'denovo'
+    denovo.mkdir()
+    (denovo / 'unstitched_contigs.csv').write_text(
+        'sample,ref,match,group_ref,contig\n'
+        'S1,HIV,1,HIV,AAA\n'
+        'S1,HIV,1,HIV,TTTTT\n'
+        'S2,HIV,1,HIV,CCCC\n'
+    )
+    session = make_session(200)
+    upload_proviral_tables(session, tmp_path, {'id': 42})
+    rows = {r['sample']: r for r in posted_rows(session)}
+    assert rows['S1']['contig_count'] == 2
+    assert rows['S1']['contig_lengths'] == '3,5'
+    assert rows['S2']['contig_count'] == 1
+    assert rows['S2']['contig_lengths'] == '4'
+    assert rows['S3']['contig_count'] == 0
+    assert rows['S3']['contig_lengths'] == ''
+    assert all(r['record_type'] == 'sample_summary' for r in rows.values())
+    assert all('sequence' not in r and 'AAA' not in json.dumps(r)
+               for r in rows.values())
+    assert posted_completions(session) == [{'lab_miseq_run_id': '42', 'rows_expected': 3}]
+
+
+def test_missing_assembly_file_does_not_invent_contig_metrics(tmp_path):
+    proviral = tmp_path / 'proviral'
+    proviral.mkdir()
+    (proviral / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict\nS1,ACGTACGT,Intact\n'
+    )
+    session = make_session(200)
+    upload_proviral_tables(session, tmp_path, {'id': 42})
+    row = posted_rows(session)[0]
+    assert 'contig_count' not in row
+    assert 'contig_lengths' not in row
+
+
+def test_invalid_assembly_csv_refuses_upload_before_first_post(tmp_path):
+    proviral = tmp_path / 'proviral'
+    proviral.mkdir()
+    (proviral / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict\nS1,ACGTACGT,Intact\n'
+    )
+    denovo = tmp_path / 'denovo'
+    denovo.mkdir()
+    (denovo / 'unstitched_contigs.csv').write_text(
+        'sample,ref,contig\nS1,HIV,\n'
+    )
+    session = make_session(200)
+    with pytest.raises(ValueError, match='empty sample or contig'):
+        upload_proviral_tables(session, tmp_path, {'id': 42})
+    assert not session.post.called
 
 
 def test_renamed_real_csv_versions_without_myverdict_are_refused(tmp_path):

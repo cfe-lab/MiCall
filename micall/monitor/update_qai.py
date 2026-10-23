@@ -12,7 +12,6 @@
 # - Always creates done_qai_upload flag, even when coverage_scores.csv is missing
 
 import csv
-import hashlib
 import re
 import typing
 from argparse import SUPPRESS
@@ -496,23 +495,44 @@ def proviral_result_file(result_folder: Path) -> Path:
     return Path(result_folder) / "proviral" / "table_precursor.csv"
 
 
-def upload_proviral_tables(session: Session, result_folder: Path, run: Run) -> None:
-    """Upload the run's Proviral intactness results to QAI.
+def proviral_contig_metrics(result_folder: Path) -> Optional[Dict[str, List[int]]]:
+    """Read assembly contig lengths, never nucleotide data or made-up names.
 
-    Idempotent by construction, not by convention: QAI upserts on
-    (run, sample, sequence), so the 24-hour per-row retry below can replay a
-    request whose response was lost after a successful commit without
-    duplicating a result.
+    Proviral table_precursor.csv is one selected *sequence* per sample. It is
+    not a contig inventory: it can be derived from a conseq and will miss other
+    contigs. MiCall's collated denovo/unstitched_contigs.csv is the assembly
+    input passed to CFEProviral and includes the sample column added by
+    KiveWatcher.extract_csv.
+    """
+    contigs_path = Path(result_folder) / 'denovo' / 'unstitched_contigs.csv'
+    if not contigs_path.is_file():
+        logger.warning('Assembly contigs CSV unavailable; contig counts/lengths will be unknown')
+        return None
+
+    lengths: Dict[str, List[int]] = defaultdict(list)
+    with contigs_path.open(newline='') as csvfile:
+        reader = csv.DictReader(csvfile)
+        if not reader.fieldnames or not {'sample', 'contig'}.issubset(reader.fieldnames):
+            raise ValueError('Assembly contigs CSV must have sample and contig columns')
+        for row in reader:
+            sample, contig = row.get('sample'), row.get('contig')
+            if not sample or not contig:
+                raise ValueError('Assembly contigs CSV contains an empty sample or contig')
+            lengths[sample].append(len(contig))
+    return lengths
+
+
+def upload_proviral_tables(session: Session, result_folder: Path, run: Run) -> None:
+    """Upload sample-level CFEProviral calls and real assembly metrics to QAI.
+
+    The source produces one analyzed sequence per sample, not a row per
+    assembled contig. No contig identifiers are fabricated or sent.
     """
     proviral_file: Path = proviral_result_file(result_folder)
-    # QAI's real JSON response uses an integer run id; older test fixtures use
-    # a string. Normalize at the boundary for the opaque contig hash as well as
-    # both write requests, so the same run yields identical replay keys.
     run_id = str(run['id'])
-    rows = upload_proviral_csv(session, run_id, proviral_file, '/proviral/create')
-    # A stored row is not an upload completion: only MiCall knows the expected
-    # count. Declare it after every row was acknowledged, including zero rows.
-    # QAI can then derive complete/partial/incomplete from its actual counters.
+    metrics = proviral_contig_metrics(Path(result_folder))
+    rows = upload_proviral_csv(session, run_id, proviral_file, '/proviral/create',
+                              contig_metrics=metrics)
     completion = retry_operation(
         lambda: session.post_json('/proviral/complete', {
             'lab_miseq_run_id': run_id,
@@ -524,78 +544,66 @@ def upload_proviral_tables(session: Session, result_folder: Path, run: Run) -> N
         raise qai_helper.QaiRequestRejected(
             'QAI did not record the Proviral upload as complete'
         )
-    # The response bodies are counted rather than accumulated and discarded.
-    # The old code built a list per row and dropped it on the floor, and then
-    # logged success unconditionally, so a run could be reported as uploaded
-    # while every row had been rejected.
     logger.info('proviral upload of %d row(s) complete for run %s',
-                len(rows), run['id'])
+                len(rows), run_id)
 
 
 def _cfeproviral_upload_row(row: Dict[str, str], run_id: str,
-                            row_number: int) -> Dict[str, str]:
-    """Convert CFEProviral's real CSV into a nucleotide-free QAI record.
+                            lengths: Optional[List[int]]) -> Dict[str, object]:
+    """Prepare a sample-summary call without nucleotide text or contig names.
 
-    CFEProviral derives MyVerdict from CFEIntact: holistic.csv 'intact' or
-    the highest-priority defect code in defects.csv (utils.py's
-    CFEINTACT_ERRORS_TABLE). Every other gene/region column in the precursor
-    CSV is a NUCLEOTIDE SEQUENCE, not a separate verdict. Never upload them.
-
-    'sequence' is also a nucleotide string, NOT a contig identifier. Derive a
-    stable, short, per-run/per-sample opaque row key rather than sending DNA
-    to an HTTP service which exposes result identifiers on its read APIs.
-    The digest is not a biological annotation; it is an idempotency key only.
-    The original nucleotide contents cannot be recovered from the identifier.
+    The cleaned 'sequence' and 25 gene fields contain nucleotide bases, not
+    identifier/contig length data. This wire shape is explicitly sample-level.
     """
     sample = row.get('sample') or ''
-    sequence = row.get('sequence') or ''
-    # Contig identity must survive a rerun with different nucleotide bases.
-    # There is no stable contig ID in CFEProviral output, so use the ordinal
-    # WITHIN a sample (not global row order and not raw DNA).
-    identifier = hashlib.sha256(
-        '\0'.join((run_id, sample, str(row_number))).encode('utf-8')
-    ).hexdigest()[:24]
-
     main_defect = (row.get('MyVerdict') or '').strip()
     verdict = ('Intact' if main_defect == 'Intact'
                else 'Defective' if main_defect else '')
-
-    safe_row = {
+    safe_row: Dict[str, object] = {
         'lab_miseq_run_id': run_id,
         'sample': sample,
-        'sequence': 'contig-' + identifier,
+        'record_type': 'sample_summary',
         'verdict': verdict,
     }
+    if lengths is not None:
+        safe_row['contig_count'] = len(lengths)
+        safe_row['contig_lengths'] = ','.join(str(n) for n in lengths)
     if main_defect and main_defect != 'Intact':
         safe_row['main_defect'] = main_defect
-
-    # Names and versions are plain metadata, not nucleotide region columns.
-    # Keep the actual field names so QAI can persist what the pipeline sent.
     for key in ('cfeproviral_version', 'cfeintact_version', 'micall_version'):
         if row.get(key):
             safe_row[key] = row[key]
     return safe_row
 
 
-def upload_proviral_csv(session: Session, run_id: str, csv_path: Path, endpoint: str) -> List[object]:
+def upload_proviral_csv(session: Session, run_id: str, csv_path: Path, endpoint: str,
+                        contig_metrics: Optional[Dict[str, List[int]]] = None) -> List[object]:
     responses: List[object] = []
     with open(csv_path, newline='') as csvfile:
         reader = csv.DictReader(csvfile)
-        sample_ordinals: Dict[str, int] = defaultdict(int)
-        for row in reader:
-            if 'MyVerdict' in reader.fieldnames:
-                # Real CFEProviral wire format. Drop *all* raw nucleotide
-                # columns before the JSON request is even constructed.
+        rows = list(reader)
+        if reader.fieldnames and 'MyVerdict' in reader.fieldnames:
+            # One sample summary per sample. Validate every identity BEFORE
+            # any HTTP write; no partial upload of a malformed CSV.
+            if not {'sample', 'sequence'}.issubset(reader.fieldnames):
+                raise ValueError('CFEProviral summary must have sample and sequence columns')
+            seen: Set[str] = set()
+            for row in rows:
                 sample = row.get('sample') or ''
-                sample_ordinal = sample_ordinals[sample]
-                sample_ordinals[sample] += 1
-                upload_row = _cfeproviral_upload_row(row, run_id, sample_ordinal)
+                if not sample.strip():
+                    raise ValueError('CFEProviral summary has an empty sample name')
+                if sample in seen:
+                    raise ValueError('Repeated sample in CFEProviral summary')
+                seen.add(sample)
+
+        for row in rows:
+            if reader.fieldnames and 'MyVerdict' in reader.fieldnames:
+                sample = row.get('sample') or ''
+                lengths = None if contig_metrics is None else contig_metrics.get(sample, [])
+                upload_row = _cfeproviral_upload_row(row, run_id, lengths)
             else:
-                # Earlier deployments/standalone tests used a four-key legacy
-                # format (verdict + 25 opaque segment strings). Keep that path
-                # while QAI accepts it; don't use it for the real CSV.
-                # A partially renamed real CSV must not fall through into
-                # a legacy byte-for-byte POST of full nucleotide sequences.
+                # Old legacy records explicitly carry an opaque sequence ID.
+                # Still fail closed on DNA-shaped or partly renamed input.
                 if any(k in row for k in ('cfeproviral_version', 'cfeintact_version')):
                     raise ValueError('Unrecognized Proviral CSV: missing MyVerdict')
                 if 'verdict' not in row:
