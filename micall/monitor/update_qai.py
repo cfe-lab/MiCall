@@ -522,17 +522,87 @@ def proviral_contig_metrics(result_folder: Path) -> Optional[Dict[str, List[int]
     return lengths
 
 
-def upload_proviral_tables(session: Session, result_folder: Path, run: Run) -> None:
-    """Upload sample-level CFEProviral calls and real assembly metrics to QAI.
+def proviral_qc_failures(result_folder: Path, run_id: str,
+                         metrics: Optional[Dict[str, List[int]]]) -> List[Dict[str, object]]:
+    """Build nameless QC failure results from CFEProviral's outcome_summary.csv.
 
-    The source produces one analyzed sequence per sample, not a row per
-    assembled contig. No contig identifiers are fabricated or sent.
+    table_precursor.csv contains only samples that reached intactness analysis.
+    The outcome summary also contains the samples that failed QC. Validate the
+    complete outcome inventory *before* uploading any rows so an inconsistent
+    pair of files cannot silently report a successful partial import.
     """
+    outcome_path = result_folder / 'proviral' / 'outcome_summary.csv'
+    if not outcome_path.is_file():
+        with (result_folder / 'proviral' / 'table_precursor.csv').open(newline='') as f:
+            fields = csv.DictReader(f).fieldnames or []
+        if 'MyVerdict' in fields:
+            raise ValueError('CFEProviral outcome_summary.csv required to report QC failures')
+        return []  # Only older legacy contig uploads lacked an outcome summary.
+
+    with (result_folder / 'proviral' / 'table_precursor.csv').open(newline='') as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames or not {'sample', 'MyVerdict'}.issubset(reader.fieldnames):
+            raise ValueError('CFEProviral table_precursor.csv needs sample and MyVerdict columns')
+        analysed_samples = [row['sample'] for row in reader]
+    if not all(analysed_samples) or len(set(analysed_samples)) != len(analysed_samples):
+        raise ValueError('Repeated sample or empty sample name in CFEProviral table_precursor.csv')
+
+    failures: List[Dict[str, object]] = []
+    seen: Set[str] = set()
+    passed_samples: Set[str] = set()
+    with outcome_path.open(newline='') as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames or not {'sample', 'passed', 'error'}.issubset(reader.fieldnames):
+            raise ValueError('CFEProviral outcome summary needs sample, passed and error columns')
+        for row in reader:
+            sample = (row.get('sample') or '').strip()
+            if not sample or sample in seen:
+                raise ValueError('CFEProviral outcome summary has empty or duplicate samples')
+            seen.add(sample)
+            passed = (row.get('passed') or '').strip()
+            if passed == 'True':
+                passed_samples.add(sample)
+                continue
+            if passed != 'False':
+                raise ValueError('CFEProviral outcome summary has unknown QC status')
+            error = (row.get('error') or '').strip()
+            if not error:
+                raise ValueError('CFEProviral QC failure has no error')
+            verdict = f'QC: {error}'
+            if len(verdict) > 100:  # QAI's overall_verdict column limit.
+                raise ValueError('CFEProviral QC error exceeds QAI verdict limit')
+            failure: Dict[str, object] = {
+                'lab_miseq_run_id': run_id,
+                'sample': sample,
+                'record_type': 'sample_summary',
+                'verdict': verdict,
+            }
+            if metrics is not None:
+                lengths = metrics.get(sample, [])
+                failure['contig_count'] = len(lengths)
+                failure['contig_lengths'] = ','.join(str(n) for n in lengths)
+            failures.append(failure)
+
+    if passed_samples != set(analysed_samples):
+        raise ValueError('CFEProviral outcome summary disagrees with table_precursor samples')
+    return failures
+
+
+def upload_proviral_tables(session: Session, result_folder: Path, run: Run) -> None:
+    """Upload all CFEProviral outcomes, including samples that failed QC."""
+    result_folder = Path(result_folder)
     proviral_file: Path = proviral_result_file(result_folder)
     run_id = str(run['id'])
-    metrics = proviral_contig_metrics(Path(result_folder))
+    metrics = proviral_contig_metrics(result_folder)
+    # Read and validate QC outcomes before making the first HTTP write.
+    failures = proviral_qc_failures(result_folder, run_id, metrics)
     rows = upload_proviral_csv(session, run_id, proviral_file, '/proviral/create',
                               contig_metrics=metrics)
+    for failure in failures:
+        rows.append(retry_operation(
+            lambda failure=failure: session.post_json('/proviral/create', failure),
+            'Posting Proviral QC failure to /proviral/create'
+        ))
     completion = retry_operation(
         lambda: session.post_json('/proviral/complete', {
             'lab_miseq_run_id': run_id,

@@ -15,7 +15,7 @@ are both silent at load time and were both live:
    and the contig label.
 """
 
-import json
+import csv
 import json
 from pathlib import Path
 from textwrap import dedent
@@ -44,7 +44,7 @@ import micall.monitor.qai_helper  # noqa: E402
 from micall.monitor.qai_helper import (QaiRequestRejected, RETRYABLE_CLIENT_STATUS,  # noqa: E402
                                        is_permanent_failure, Session)
 from micall.monitor.update_qai import (proviral_result_file, upload_proviral_csv,  # noqa: E402
-                                       upload_proviral_tables)
+                                       upload_proviral_tables as _upload_proviral_tables)
 
 
 def _response(status_code, body='{"error":"nope"}'):
@@ -68,6 +68,28 @@ def make_session(status_code, body='{"error":"nope"}'):
     session.post = MagicMock(return_value=response)
     session.get = MagicMock(return_value=response)
     return session
+
+
+def upload_proviral_tables(session, result_folder, run):
+    """Supply matching success outcomes to older isolated upload fixtures.
+
+    Tests with an explicit outcome_summary.csv exercise the actual failure
+    inventory; older fixtures without one represent all-passing outcomes.
+    """
+    proviral = Path(result_folder) / 'proviral'
+    precursor = proviral / 'table_precursor.csv'
+    outcome = proviral / 'outcome_summary.csv'
+    if precursor.is_file() and not outcome.is_file():
+        with precursor.open(newline='') as f:
+            reader = csv.DictReader(f)
+            if 'MyVerdict' in (reader.fieldnames or []):
+                samples = [row.get('sample') or '' for row in reader]
+                with outcome.open('w', newline='') as out:
+                    writer = csv.DictWriter(out, fieldnames=['sample', 'passed', 'error'])
+                    writer.writeheader()
+                    writer.writerows({'sample': sample, 'passed': 'True', 'error': ''}
+                                     for sample in samples)
+    return _upload_proviral_tables(session, result_folder, run)
 
 
 # --- Classification: what must not be retried ---
@@ -574,3 +596,94 @@ def test_completion_not_sent_when_an_upload_row_is_refused(tmp_path):
     with pytest.raises(QaiRequestRejected):
         upload_proviral_tables(session, tmp_path, {'id': '42'})
     assert [p.removeprefix('http://qai.example') for p in posted_paths(session)] == ['/proviral/create', '/proviral/create']
+
+
+def test_proviral_upload_includes_qc_failures_with_exact_errors_and_contig_metrics(tmp_path):
+    proviral = tmp_path / 'proviral'
+    proviral.mkdir()
+    (proviral / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict\n'
+        'S1,ATGC,Intact\n'
+        'S2,GGGG,LongDeletion\n'
+    )
+    (proviral / 'outcome_summary.csv').write_text(
+        'sample,passed,error\n'
+        'S1,True,\n'
+        'S2,True,\n'
+        'S3,False,multiple contigs\n'
+        'S4,False,primer error\n'
+    )
+    denovo = tmp_path / 'denovo'
+    denovo.mkdir()
+    (denovo / 'unstitched_contigs.csv').write_text(
+        'sample,contig\n'
+        'S1,AAA\n'
+        'S3,TTTTT\n'
+        'S3,CCCC\n'
+    )
+
+    session = make_session(200)
+    upload_proviral_tables(session, tmp_path, {'id': 42})
+    rows = {row['sample']: row for row in posted_rows(session)}
+    assert set(rows) == {'S1', 'S2', 'S3', 'S4'}
+    assert rows['S1']['verdict'] == 'Intact'
+    assert rows['S2']['verdict'] == 'Defective'
+    assert rows['S3']['verdict'] == 'QC: multiple contigs'
+    assert rows['S4']['verdict'] == 'QC: primer error'
+    assert rows['S3']['contig_count'] == 2
+    assert rows['S3']['contig_lengths'] == '5,4'
+    assert rows['S4']['contig_count'] == 0
+    assert all(row['record_type'] == 'sample_summary' and 'sequence' not in row
+               for row in rows.values())
+    assert posted_completions(session) == [{'lab_miseq_run_id': '42', 'rows_expected': 4}]
+
+    # A retry sends the same identities and does not invent additional results.
+    replay = make_session(200)
+    upload_proviral_tables(replay, tmp_path, {'id': 42})
+    assert posted_rows(replay) == posted_rows(session)
+
+
+@pytest.mark.parametrize('outcomes', [
+    'sample,passed,error\nS1,True,\nS2,False,\n',
+    'sample,passed,error\nS1,True,\nS2,False,primer error\nS2,False,primer error\n',
+    'sample,passed,error\nS1,True,\nS2,Unknown,primer error\n',
+    'sample,passed,error\nS1,False,primer error\n',
+])
+def test_invalid_qc_outcome_refuses_before_first_post(tmp_path, outcomes):
+    proviral = tmp_path / 'proviral'
+    proviral.mkdir()
+    (proviral / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict\nS1,ATGC,Intact\n'
+    )
+    (proviral / 'outcome_summary.csv').write_text(outcomes)
+    session = make_session(200)
+    with pytest.raises(ValueError):
+        upload_proviral_tables(session, tmp_path, {'id': 42})
+    assert not session.post.called
+
+
+def test_qc_error_too_long_refuses_before_first_post(tmp_path):
+    proviral = tmp_path / 'proviral'
+    proviral.mkdir()
+    (proviral / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict\nS1,ATGC,Intact\n'
+    )
+    (proviral / 'outcome_summary.csv').write_text(
+        'sample,passed,error\nS1,True,\nS2,False,' + 'x' * 97 + '\n'
+    )
+    session = make_session(200)
+    with pytest.raises(ValueError, match='limit'):
+        upload_proviral_tables(session, tmp_path, {'id': 42})
+    assert not session.post.called
+
+
+def test_missing_outcome_summary_cannot_silently_omit_qc_failures(tmp_path):
+    proviral = tmp_path / 'proviral'
+    proviral.mkdir()
+    (proviral / 'table_precursor.csv').write_text(
+        'sample,sequence,MyVerdict\nS1,ATGC,Intact\n'
+    )
+    session = make_session(200)
+    with pytest.raises(ValueError, match='outcome_summary.csv required'):
+        _upload_proviral_tables(session, tmp_path, {'id': 42})
+    assert not session.post.called
