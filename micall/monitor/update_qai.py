@@ -33,6 +33,7 @@ from micall.monitor import qai_helper
 from micall.utils import sample_sheet_parser
 from micall.core.project_config import ProjectConfig, G2P_SEED_NAME
 from micall.monitor import disk_operations
+from micall.monitor.proviral_artifacts import upload_proviral_artifacts
 
 logger = logging.getLogger('update_qai')
 
@@ -798,8 +799,10 @@ def process_folder(item: Tuple[Path, PipelineType], qai_server: str, qai_user: s
         # normal outcome, not a failure to report.
         if pipeline_group == PipelineType.PROVIRAL:
             upload_proviral_tables(session, result_folder, run)
+            upload_proviral_artifacts(session, result_folder, str(run['id']), retry_operation)
         elif proviral_result_file(result_folder).is_file():
             upload_proviral_tables(session, result_folder, run)
+            upload_proviral_artifacts(session, result_folder, str(run['id']), retry_operation)
 
         # DENOVO
         if pipeline_group in (PipelineType.DENOVO_MAIN,
