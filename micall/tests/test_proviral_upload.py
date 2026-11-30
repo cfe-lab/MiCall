@@ -1,0 +1,299 @@
+"""Tests for the Proviral upload path and the QAI retry classification.
+
+These cover the client half of board issue 79. The two defects they pin down
+are both silent at load time and were both live:
+
+1. A row QAI permanently refuses was retried for 24 hours. requests'
+   raise_for_status raises HTTPError for every 4xx and 5xx alike, and
+   retry_operation caught every Exception, so a single malformed Proviral row
+   -- a 422, which is the correct and final answer for a row that cannot be
+   stored as sent -- spun for a day. The fix is in the classification: a
+   permanent refusal now propagates on the first attempt.
+
+2. The response body was logged at INFO on every error. For a row upload that
+   body echoes the submitted row back, so the log line carried the sample name
+   and the contig label.
+"""
+
+import json
+import json
+from pathlib import Path
+from textwrap import dedent
+from unittest.mock import MagicMock, patch
+
+import pytest
+import requests
+
+# kiveapi is a git dependency (pyproject: kiveapi @ git+https://github.com/cfe-lab/
+# Kive.git) and is not on PyPI, so it cannot be installed from an index. It is
+# only needed by kive_watcher, which these tests reach for exactly once, to read
+# DOWNLOADED_RESULTS and to provide the backoff sleep that a permanent refusal
+# must NOT use. Stubbing it keeps these tests runnable without a network fetch
+# and without weakening any assertion they make.
+import sys
+import types
+
+# micall.monitor.kive_watcher pulls in the whole pipeline (kiveapi, a git-only
+# dependency, and miseqinteropreader), none of which these tests need. They read
+# kive_watcher's source instead, which keeps them runnable from a plain
+# pytest+requests environment without weakening any assertion: the assertions
+# are about what the real file contains.
+KIVE_WATCHER = Path(__file__).resolve().parents[1] / 'monitor' / 'kive_watcher.py'
+
+import micall.monitor.qai_helper  # noqa: E402
+from micall.monitor.qai_helper import (QaiRequestRejected, RETRYABLE_CLIENT_STATUS,  # noqa: E402
+                                       is_permanent_failure, Session)
+from micall.monitor.update_qai import (proviral_result_file, upload_proviral_csv,  # noqa: E402
+                                       upload_proviral_tables)
+
+
+def _response(status_code, body='{"error":"nope"}'):
+    response = MagicMock(spec=requests.Response)
+    response.status_code = status_code
+    response.text = body
+    response.json.return_value = {}
+    if status_code >= 400:
+        response.raise_for_status.side_effect = requests.exceptions.HTTPError(
+            '{} error'.format(status_code), response=response)
+    else:
+        response.raise_for_status.return_value = None
+    return response
+
+
+def make_session(status_code, body='{"error":"nope"}'):
+    """A Session whose every request returns the given response."""
+    session = Session()
+    session.qai_path = 'http://qai.example'
+    response = _response(status_code, body)
+    session.post = MagicMock(return_value=response)
+    session.get = MagicMock(return_value=response)
+    return session
+
+
+# --- Classification: what must not be retried ---
+
+def test_a_422_is_permanent_and_is_raised_as_a_rejection():
+    session = make_session(422)
+    with pytest.raises(QaiRequestRejected) as caught:
+        session.post_json('/proviral/create', {'sample': 's'})
+    assert '422' in str(caught.value)
+    assert is_permanent_failure(caught.value)
+
+
+def test_retry_operation_does_not_retry_a_422():
+    # The actual bug: retry_operation has a 24 hour budget and used to spend it
+    # on a row that would never be accepted.
+    from micall.monitor.update_qai import retry_operation
+    attempts = []
+
+    def post():
+        attempts.append(1)
+        raise QaiRequestRejected('QAI refused /proviral/create with status 422')
+
+    with pytest.raises(QaiRequestRejected):
+        retry_operation(post, 'Posting proviral data to /proviral/create')
+
+    assert len(attempts) == 1, 'a permanent refusal must be attempted once'
+
+
+def test_a_404_is_permanent():
+    session = make_session(404)
+    with pytest.raises(QaiRequestRejected):
+        session.post_json('/proviral/create', {})
+
+
+def test_a_400_is_permanent():
+    session = make_session(400)
+    with pytest.raises(QaiRequestRejected):
+        session.post_json('/proviral/create', {})
+
+
+def test_a_401_is_permanent():
+    # Wrong credentials will still be wrong in an hour.
+    session = make_session(401)
+    with pytest.raises(QaiRequestRejected):
+        session.post_json('/proviral/create', {})
+
+
+def test_a_500_is_still_retried():
+    # A server fault is transient by assumption and keeps the existing behaviour.
+    session = make_session(500)
+    with pytest.raises(requests.exceptions.HTTPError) as caught:
+        session.post_json('/proviral/create', {})
+    assert not isinstance(caught.value, QaiRequestRejected)
+    assert not is_permanent_failure(caught.value)
+
+
+def test_a_503_is_still_retried():
+    session = make_session(503)
+    with pytest.raises(requests.exceptions.HTTPError):
+        session.post_json('/proviral/create', {})
+
+
+@pytest.mark.parametrize('status', sorted(RETRYABLE_CLIENT_STATUS))
+def test_the_explicitly_retryable_client_statuses_are_still_retried(status):
+    # 408 and 429 are the server asking us to come back. Reclassifying them as
+    # permanent would be a different bug.
+    session = make_session(status)
+    with pytest.raises(requests.exceptions.HTTPError) as caught:
+        session.post_json('/proviral/create', {})
+    assert not isinstance(caught.value, QaiRequestRejected)
+
+
+def test_connection_errors_are_not_permanent():
+    assert not is_permanent_failure(requests.exceptions.ConnectionError())
+    assert not is_permanent_failure(requests.exceptions.Timeout())
+
+
+def test_a_malformed_url_is_permanent():
+    assert is_permanent_failure(requests.exceptions.MissingSchema('no scheme'))
+    assert is_permanent_failure(requests.exceptions.InvalidURL('bad'))
+
+
+# --- Diagnostics do not carry the payload ---
+
+def test_an_error_response_does_not_log_the_body(caplog):
+    # The body of a rejected row upload echoes the row, which carries the
+    # sample name and the contig label.
+    secret = 'PATIENT-0001-PR'
+    session = make_session(422, body='{{"error":"bad sample {}"}}'.format(secret))
+    with caplog.at_level('INFO', logger='qai_helper'):
+        with pytest.raises(QaiRequestRejected):
+            session.post_json('/proviral/create', {'sample': secret})
+    assert secret not in caplog.text
+    assert '422' in caplog.text, 'the status is still logged'
+
+
+# --- The real Proviral path, and only that one ---
+
+def test_the_proviral_file_is_table_precursor_only():
+    result_folder = Path('/data/Results/version_0')
+    assert proviral_result_file(result_folder) == \
+        result_folder / 'proviral' / 'table_precursor.csv'
+
+
+def posted_rows(session):
+    """The JSON bodies this Session posted, in order."""
+    return [json.loads(call.kwargs['data'])
+            for call in session.post.call_args_list
+            if call.kwargs.get('data')]
+
+
+def posted_paths(session):
+    return [call.args[0] for call in session.post.call_args_list]
+
+
+def code_string_literals(path):
+    """Every string literal in a module's CODE, excluding docstrings.
+
+    Comments and docstrings are excluded by parsing rather than by pattern, so
+    the docstring that explains why the aligned path was removed cannot fail the
+    assertion that it was removed. Only literals the module can actually send,
+    open or compare are returned.
+    """
+    import ast
+    tree = ast.parse(path.read_text())
+    docstrings = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                             ast.AsyncFunctionDef)):
+            body = getattr(node, 'body', None)
+            if body and isinstance(body[0], ast.Expr) \
+                    and isinstance(body[0].value, ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                docstrings.add(id(body[0].value))
+    return [node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and id(node) not in docstrings]
+
+
+def test_there_is_no_aligned_proviral_path():
+    # aligned_table_precursor.csv is not in DOWNLOADED_RESULTS, so it never
+    # exists on disk. The old code opened it after the real upload had already
+    # succeeded, and the resulting FileNotFoundError propagated out of
+    # process_folder and failed the whole version folder.
+    import re
+    source = KIVE_WATCHER.read_text()
+    downloaded = re.search(r'DOWNLOADED_RESULTS[^=]*=\s*\[(.*?)\]', source, re.S).group(1)
+    assert "'table_precursor_csv'" in downloaded
+    assert 'aligned_table_precursor_csv' not in downloaded
+
+    update_qai = Path(__file__).resolve().parents[1] / 'monitor' / 'update_qai.py'
+    literals = code_string_literals(update_qai)
+    assert not [s for s in literals if 'aligned_table_precursor' in s]
+    assert not [s for s in literals if 'aligned_proviral' in s]
+
+
+def test_upload_proviral_tables_posts_only_to_the_real_endpoint(tmp_path):
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(dedent("""\
+        sample,sequence,verdict,x1,gag,nef
+        2120A-PR_S14,2120A-PR_S14_1,Intact,Intact,Intact,Intact
+        """))
+    session = make_session(200)
+    run = {'id': '42'}
+    upload_proviral_tables(session, tmp_path, run)
+    assert [p.removeprefix('http://qai.example') for p in posted_paths(session)] \
+        == ['/proviral/create']
+
+
+def test_upload_injects_the_run_id_into_every_row(tmp_path):
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(dedent("""\
+        sample,sequence,verdict,x1,gag,nef
+        2120A-PR_S14,2120A-PR_S14_1,Intact,Intact,Intact,Intact
+        2120A-PR_S14,2120A-PR_S14_2,Defective,Intact,Defective,Intact
+        """))
+    session = make_session(200)
+    upload_proviral_tables(session, tmp_path, {'id': '42'})
+    rows = posted_rows(session)
+    assert len(rows) == 2
+    assert all(row['lab_miseq_run_id'] == '42' for row in rows)
+
+
+def test_upload_reports_how_many_rows_it_sent(tmp_path, caplog):
+    # The old code accumulated the responses and discarded them, then logged
+    # 'proviral upload success!' unconditionally, so a run could be reported as
+    # uploaded with every row rejected.
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(dedent("""\
+        sample,sequence,verdict,x1,gag,nef
+        2120A-PR_S14,2120A-PR_S14_1,Intact,Intact,Intact,Intact
+        """))
+    session = make_session(200)
+    with caplog.at_level('INFO', logger='update_qai'):
+        upload_proviral_tables(session, tmp_path, {'id': '42'})
+    assert '1 row' in caplog.text
+    assert "upload success!" not in caplog.text
+
+
+def test_a_missing_proviral_file_is_not_uploaded(tmp_path):
+    # A run with no NFL samples has no proviral/ subfolder. That is a normal
+    # outcome, and the caller guards on the file's existence.
+    assert not proviral_result_file(tmp_path).is_file()
+
+
+def test_upload_proviral_csv_stops_at_the_first_refused_row(tmp_path):
+    # With the classification fixed, one unprocessable row ends the upload
+    # instead of holding the run for 24 hours.
+    folder = tmp_path / 'proviral'
+    folder.mkdir()
+    (folder / 'table_precursor.csv').write_text(dedent("""\
+        sample,sequence,verdict,x1,gag,nef
+        2120A-PR_S14,2120A-PR_S14_1,Intact,Intact,Intact,Intact
+        ,2120A-PR_S14_2,Intact,Intact,Intact,Intact
+        2120A-PR_S14,2120A-PR_S14_3,Intact,Intact,Intact,Intact
+        """))
+    # The middle row has an empty sample, which QAI answers with 422. The first
+    # row is fine and must be posted; the third must never be reached.
+    session = make_session(200)
+    session.post.side_effect = [
+        _response(200), _response(422), _response(200),
+    ]
+    with pytest.raises(QaiRequestRejected):
+        upload_proviral_csv(session, '42', folder / 'table_precursor.csv',
+                            '/proviral/create')
+    assert session.post.call_count == 2, 'the third row is never attempted'

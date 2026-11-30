@@ -50,6 +50,16 @@ def retry_operation(operation, operation_name: str):
     - QAI API failures (authentication, server errors)
     - File system issues (missing files, corrupted data)
 
+    It does NOT retry a failure that retrying cannot fix. qai_helper raises
+    QaiRequestRejected for a response QAI permanently refused -- a 422 for a
+    malformed row, a 404 for a record that does not exist -- and those
+    propagate immediately. Without that, a single unprocessable row would be
+    retried every few minutes for MAXIMUM_RETRY_TIME, which is 24 hours, holding
+    the whole run's upload open against a request that will never succeed. The
+    fix is in the classification, deliberately not in having QAI report 5xx
+    instead: 422 is the correct status for a row that cannot be stored as sent,
+    and misreporting it would be a lie the client then acts on.
+
     Args:
         operation: Callable that performs the operation
         operation_name: Human-readable name for logging
@@ -58,10 +68,11 @@ def retry_operation(operation, operation_name: str):
         The result of the successful operation
 
     Raises:
-        RuntimeError: If the operation keeps failing for longer than MAXIMUM_RETRY_TIME
+        The original exception when the failure is permanent, so the caller sees
+        why rather than a generic "failed after 1 day of retrying".
+        RuntimeError if a retryable failure keeps failing for longer than
+        MAXIMUM_RETRY_TIME.
     """
-
-    from micall.monitor.kive_watcher import wait_for_retry
 
     attempt_count = 0
     start_time = None
@@ -71,6 +82,23 @@ def retry_operation(operation, operation_name: str):
         try:
             return operation()
         except Exception as ex:
+            if qai_helper.is_permanent_failure(ex):
+                # No elapsed time, no attempt count, no backoff, and no import
+                # of the Kive client to get the backoff from. This is a final
+                # answer about this request, and retrying it for a day would
+                # only delay the operator finding out.
+                logger.error(
+                    '%s was permanently refused; not retrying',
+                    operation_name,
+                )
+                raise
+
+            # Imported here rather than at the top of the function so that
+            # deciding a failure is permanent does not require loading the Kive
+            # client. kive_watcher is the pipeline's largest module and it is
+            # irrelevant to a row QAI has already refused.
+            from micall.monitor.kive_watcher import wait_for_retry
+
             attempt_count += 1
             last_exception = ex
 
@@ -449,20 +477,42 @@ def upload_review_to_qai(coverage_file: TextIO, collated_counts_file: TextIO, ca
     )
 
 
-def upload_proviral_tables(session: Session, result_folder: str, run: Run) -> None:
-    proviral_file: str = os.path.join(result_folder, "proviral",
-                                 "table_precursor.csv")
-    aln_proviral_file: str = os.path.join(result_folder, "proviral",
-                                     "aligned_table_precursor.csv")
-    upload_proviral_csv(session, run['id'], proviral_file, '/proviral/create')
-    logger.info('proviral upload success!')
-    upload_proviral_csv(session, run['id'],
-                        aln_proviral_file,
-                        '/aligned_proviral/create')
-    logger.info('aligned proviral upload success!')
+def proviral_result_file(result_folder: Path) -> Path:
+    """The one Proviral file that exists on disk.
+
+    table_precursor.csv is in kive_watcher's DOWNLOADED_RESULTS, so it is
+    downloaded from Kive and collated to <result_folder>/proviral/.
+
+    aligned_table_precursor.csv is NOT in that list. It is named nowhere else in
+    the repository, it is never downloaded, and it never exists on disk, so the
+    aligned upload that used to live here could only ever raise FileNotFoundError
+    -- after the real upload had already succeeded, and outside any
+    retry_operation, so it would propagate and fail the whole version folder.
+    There is no aligned endpoint on the QAI side either. Dropping it is the fix;
+    re-adding it would require adding the file to DOWNLOADED_RESULTS first.
+    """
+    return Path(result_folder) / "proviral" / "table_precursor.csv"
 
 
-def upload_proviral_csv(session: Session, run_id: str, csv_path: str, endpoint: str) -> List[object]:
+def upload_proviral_tables(session: Session, result_folder: Path, run: Run) -> None:
+    """Upload the run's Proviral intactness results to QAI.
+
+    Idempotent by construction, not by convention: QAI upserts on
+    (run, sample, sequence), so the 24-hour per-row retry below can replay a
+    request whose response was lost after a successful commit without
+    duplicating a result.
+    """
+    proviral_file: Path = proviral_result_file(result_folder)
+    rows = upload_proviral_csv(session, run['id'], proviral_file, '/proviral/create')
+    # The response bodies are counted rather than accumulated and discarded.
+    # The old code built a list per row and dropped it on the floor, and then
+    # logged success unconditionally, so a run could be reported as uploaded
+    # while every row had been rejected.
+    logger.info('proviral upload of %d row(s) complete for run %s',
+                len(rows), run['id'])
+
+
+def upload_proviral_csv(session: Session, run_id: str, csv_path: Path, endpoint: str) -> List[object]:
     responses: List[object] = []
     with open(csv_path, newline='') as csvfile:
         reader = csv.DictReader(csvfile)
@@ -563,21 +613,42 @@ def process_folder(item: Tuple[Path, PipelineType], qai_server: str, qai_user: s
         run = retry_find_run(session, experiment_name)
 
         # PROVIRAL
+        #
+        # Proviral does not need its own done-marker or its own pass through
+        # upload_loop. By the time this runs, done_all_processing exists, and
+        # kive_watcher.check_completed_folders only touches that flag once
+        # every active pipeline group -- PROVIRAL included -- has been collated
+        # into this same Results/version_<v>/ tree. So proviral/table_precursor.csv
+        # is already here, and the existing once-per-version-folder pass is the
+        # right place to upload it. Adding a second pass would mean a second
+        # done-marker, a second scan, and a second failure mode, in exchange for
+        # nothing.
+        #
+        # The guard is the file's existence rather than the pipeline group,
+        # because this function is called with PipelineType.MAIN for every
+        # version folder and Proviral only runs for NFL-project samples. A run
+        # with no Proviral results has no proviral/ subfolder, and that is a
+        # normal outcome, not a failure to report.
         if pipeline_group == PipelineType.PROVIRAL:
-            # upload_proviral_tables(session, result_folder, run)
-            pass
+            upload_proviral_tables(session, result_folder, run)
+        elif proviral_result_file(result_folder).is_file():
+            upload_proviral_tables(session, result_folder, run)
+
         # DENOVO
-        elif pipeline_group in (PipelineType.DENOVO_MAIN,
-                                PipelineType.DENOVO_MIDI,
-                                PipelineType.DENOVO_RESISTANCE):
+        if pipeline_group in (PipelineType.DENOVO_MAIN,
+                              PipelineType.DENOVO_MIDI,
+                              PipelineType.DENOVO_RESISTANCE):
             # Do nothing
             pass
         # REMAPPED
-        else:
+        elif pipeline_group == PipelineType.MAIN:
             retry_operation(
                 lambda: process_remapped(result_folder, session, run, pipeline_version),
                 f"Processing remapped data for {result_folder}"
             )
+        # Anything else has no QAI upload step.
+        else:
+            pass
 
 
 def process_remapped(result_folder: Path, session: Session, run: Run, pipeline_version: str) -> None:
@@ -655,16 +726,26 @@ def upload_loop(qai_server: str, qai_user: str, qai_password: str, pipeline_vers
             for results_path in results_paths:
                 done_qai_flag = results_path / 'done_qai_upload'
                 coverage_scores = results_path / 'coverage_scores.csv'
+                proviral_file = proviral_result_file(results_path)
 
-                def check_coverage_file():
-                    return coverage_scores.exists()
+                def check_uploadable_files():
+                    """Which of this folder's QAI uploads have anything to do.
 
-                has_coverage_file = retry_operation(
-                    check_coverage_file,
-                    f"Checking coverage file for {results_path}",
+                    The two are independent. coverage_scores.csv gates the
+                    remapped upload; proviral/table_precursor.csv gates the
+                    Proviral upload. Deciding both from the coverage file alone
+                    would silently skip Proviral for any run whose remapped
+                    output is missing, and a skipped Proviral upload is exactly
+                    the silent-failure mode this path is being fixed to remove.
+                    """
+                    return coverage_scores.exists(), proviral_file.is_file()
+
+                has_coverage_file, has_proviral_file = retry_operation(
+                    check_uploadable_files,
+                    f"Checking upload inputs for {results_path}",
                 )
 
-                if has_coverage_file:
+                if has_coverage_file or has_proviral_file:
                     try:
                         process_folder((results_path, PipelineType.MAIN),
                                        qai_server, qai_user, qai_password,
@@ -674,7 +755,8 @@ def upload_loop(qai_server: str, qai_user: str, qai_password: str, pipeline_vers
                         logger.error("QAI upload failed for %s", results_path, exc_info=True)
                         status = 'failed'
                 else:
-                    logger.debug("Skipping QAI upload for %s (coverage_scores.csv missing)", results_path)
+                    logger.debug("Skipping QAI upload for %s (no coverage_scores.csv "
+                                 "and no proviral/table_precursor.csv)", results_path)
                     status = 'skipped'
 
                 def write_done_flag():
