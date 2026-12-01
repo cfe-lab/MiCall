@@ -1,3 +1,5 @@
+#! /bin/sh
+
 import argparse
 import csv
 import logging
