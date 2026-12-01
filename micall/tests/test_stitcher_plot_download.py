@@ -1,9 +1,10 @@
 """
 Tests for downloading stitcher plot SVG files from Kive.
 """
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from micall.monitor.kive_watcher import KiveWatcher, FolderWatcher, trim_name
+from micall.monitor.kive_watcher import trim_name
+from micall.utils.kive_collate import move_stitcher_plot
 from micall.tests.test_kive_watcher import create_kive_watcher_with_main_run, create_raw_data_with_two_samples, create_mock_open_kive, create_default_config
 
 # To avoid unused import warning
@@ -19,6 +20,12 @@ def test_stitcher_plot_svg_in_downloaded_results():
     assert 'stitcher_plot_svg' in DOWNLOADED_RESULTS
 
 
+def test_conseq_ins_csv_in_downloaded_results():
+    """Test that conseq_ins_csv is in the list of DOWNLOADED_RESULTS"""
+    from micall.monitor.kive_watcher import DOWNLOADED_RESULTS
+    assert 'conseq_ins_csv' in DOWNLOADED_RESULTS
+
+
 def test_move_stitcher_plot_single_sample(tmp_path):
     """Test moving stitcher plot for a single sample"""
     # Setup
@@ -32,12 +39,10 @@ def test_move_stitcher_plot_single_sample(tmp_path):
     source_file = source_dir / "stitcher_plot.svg"
     source_file.write_text("<svg>test stitcher plot</svg>")
 
-    # Create folder watcher mock
-    folder_watcher = Mock(spec=FolderWatcher)
-    folder_watcher.all_samples = [sample_name]
+    sample_names = [sample_name]
 
     # Execute
-    KiveWatcher.move_stitcher_plot(folder_watcher, scratch_path, results_path)
+    move_stitcher_plot([trim_name(name) for name in sample_names], scratch_path, results_path)
 
     # Verify
     expected_path = results_path / "stitcher_plots" / f"{trim_name(sample_name)}_stitcher_plot.svg"
@@ -60,12 +65,9 @@ def test_move_stitcher_plot_multiple_samples(tmp_path):
         source_file = source_dir / "stitcher_plot.svg"
         source_file.write_text(f"<svg>{sample_name} stitcher plot</svg>")
 
-    # Create folder watcher mock
-    folder_watcher = Mock(spec=FolderWatcher)
-    folder_watcher.all_samples = sample_names
 
     # Execute
-    KiveWatcher.move_stitcher_plot(folder_watcher, scratch_path, results_path)
+    move_stitcher_plot([trim_name(name) for name in sample_names], scratch_path, results_path)
 
     # Verify all files were moved
     plots_dir = results_path / "stitcher_plots"
@@ -88,12 +90,10 @@ def test_move_stitcher_plot_missing_file(tmp_path):
     source_dir = scratch_path / trim_name(sample_name)
     source_dir.mkdir(parents=True)
 
-    # Create folder watcher mock
-    folder_watcher = Mock(spec=FolderWatcher)
-    folder_watcher.all_samples = [sample_name]
+    sample_names = [sample_name]
 
     # Execute - should not raise an error
-    KiveWatcher.move_stitcher_plot(folder_watcher, scratch_path, results_path)
+    move_stitcher_plot([trim_name(name) for name in sample_names], scratch_path, results_path)
 
     # Verify
     plots_dir = results_path / "stitcher_plots"
@@ -112,12 +112,10 @@ def test_move_stitcher_plot_removes_empty_directory(tmp_path):
     source_dir = scratch_path / trim_name(sample_name)
     source_dir.mkdir(parents=True)
 
-    # Create folder watcher mock
-    folder_watcher = Mock(spec=FolderWatcher)
-    folder_watcher.all_samples = [sample_name]
+    sample_names = [sample_name]
 
     # Execute
-    KiveWatcher.move_stitcher_plot(folder_watcher, scratch_path, results_path)
+    move_stitcher_plot([trim_name(name) for name in sample_names], scratch_path, results_path)
 
     # Verify
     plots_dir = results_path / "stitcher_plots"
@@ -128,7 +126,6 @@ def test_move_stitcher_plot_removes_empty_directory(tmp_path):
 def test_folder_completed_with_stitcher_plot(raw_data_with_two_samples, mock_open_kive, default_config, tmp_path):
     """Test that stitcher plots are moved correctly from scratch to results"""
     # Simplify the test: just test the move_stitcher_plot function directly
-    from micall.monitor.kive_watcher import KiveWatcher, trim_name
 
     # Create test structure
     scratch_denovo_path = tmp_path / "scratch_denovo"
@@ -141,12 +138,10 @@ def test_folder_completed_with_stitcher_plot(raw_data_with_two_samples, mock_ope
     stitcher_plot_content = b"<svg><text>Stitcher plot</text></svg>"
     (sample_scratch / "stitcher_plot.svg").write_bytes(stitcher_plot_content)
 
-    # Create a mock folder_watcher with the sample
-    folder_watcher = Mock(spec=FolderWatcher)
-    folder_watcher.all_samples = [sample_name]
+    sample_names = [sample_name]
 
     # Call move_stitcher_plot
-    KiveWatcher.move_stitcher_plot(folder_watcher, scratch_denovo_path, results_path)
+    move_stitcher_plot([trim_name(name) for name in sample_names], scratch_denovo_path, results_path)
 
     # Verify the file was moved
     expected_path = results_path / "stitcher_plots" / f"{trim_name(sample_name)}_stitcher_plot.svg"
@@ -200,7 +195,7 @@ def test_stitcher_plot_svg_argument_in_micall_kive():
         'conseq_region.csv',
     ]
 
-    with patch.object(sys, 'argv', ['micall_kive'] + test_args):
+    with patch.object(sys, 'argv', ['micall_kive', *test_args]):
         args = parse_args()
         assert hasattr(args, 'stitcher_plot_svg')
         assert args.stitcher_plot_svg == 'stitcher_plot.svg'
@@ -255,3 +250,4 @@ def test_stitcher_plot_passed_to_sample():
 
     # Verify that stitcher_plot_svg is accessible via the sample object
     assert sample.stitcher_plot_svg == 'stitcher_plot.svg'
+    assert sample.conseq_ins_csv == 'conseq_ins.csv'

@@ -1,3 +1,4 @@
+#! /usr/bin/env python3
 """
 Takes preliminary SAM as CSV input.  Iterative re-mapping of reads from
 original FASTQ files.
@@ -11,12 +12,17 @@ from typing import Callable, Optional
 from collections import Counter, defaultdict
 import csv
 from csv import DictReader, DictWriter
+from contextlib import ExitStack, closing
 from functools import partial
+import gzip as gzip_lib
+from itertools import groupby, islice
 from logging import getLogger
 import os
 import re
 import shutil
+import sqlite3
 import sys
+from tempfile import TemporaryDirectory
 
 # noinspection PyUnresolvedReferences
 from pathlib import Path
@@ -26,6 +32,8 @@ from gotoh import align_it
 import Levenshtein
 
 from micall.core import project_config
+from micall.core.denovo_multimap import (
+    DENOVO_BOWTIE_THREADS, MAX_DENOVO_ALIGNMENTS, select_best_pairs)
 from micall.core.project_config import ProjectConfig
 from micall.core.sam2aln import apply_cigar, merge_pairs, merge_inserts
 from micall.core.prelim_map import READ_GAP_OPEN, READ_GAP_EXTEND, REF_GAP_OPEN, \
@@ -130,11 +138,11 @@ def merge_reads(quality_cutoff, read_pair):
          qual) = read[:11]  # ignore optional fields
         if is_unmapped_read(flag):
             continue
-        filtered_reads.append(dict(rname=rname,
-                                   cigar=cigar,
-                                   seq=seq,
-                                   qual=qual,
-                                   pos=int(refpos_str)))
+        filtered_reads.append({'rname': rname,
+                                   'cigar': cigar,
+                                   'seq': seq,
+                                   'qual': qual,
+                                   'pos': int(refpos_str)})
     if not filtered_reads:
         return None
     seq1, qual1, ins1 = apply_cigar(filtered_reads[0]['cigar'],
@@ -201,7 +209,7 @@ def sam_to_conseqs(samfile,
     """
 
     if debug_reports:
-        for key in debug_reports.keys():
+        for key in debug_reports.keys():  # noqa: SIM118
             debug_reports[key] = Counter()
 
     # refmap structure: {refname: {pos: Counter({nuc: count})}}
@@ -231,7 +239,7 @@ def sam_to_conseqs(samfile,
             mixtures = []
             nucs = set()
             qualities = set()
-            for nuc, quality in counts.keys():
+            for nuc, quality in counts.keys():  # noqa: SIM118
                 nucs.add(nuc)
                 qualities.add(quality)
             qualities = sorted(qualities)
@@ -308,9 +316,9 @@ def drop_drifters(relevant_conseqs: typing.Dict[str, str],
                 # Consensus is farther from starting seed than another seed: drop it?
                 drifted_seeds.append((read_counts[name], name))
             if distance_report is not None:
-                distance_report[name] = dict(seed_dist=seed_dist,
-                                             other_dist=other_dist,
-                                             other_seed=other_seed)
+                distance_report[name] = {'seed_dist': seed_dist,
+                                             'other_dist': other_dist,
+                                             'other_seed': other_seed}
         distance_report = None  # Only update during first iteration.
         if drifted_seeds:
             drifted_seeds.sort()
@@ -377,7 +385,7 @@ def counts_to_conseqs(refmap, seeds=None):
             end = max(end, len(seed)+1)
         for pos in range(1, end):
             nuc_counts = pos_nucs.get(pos)
-            most_common = nuc_counts and find_top_token(nuc_counts) or None
+            most_common = (nuc_counts and find_top_token(nuc_counts)) or None
             if most_common is None:
                 if seed is None:
                     conseq += 'N'
@@ -516,10 +524,10 @@ def remap(fastq1: Path,
 
         remap_counts_writer = csv.DictWriter(
             remap_counts_file,
-            'type count filtered_count seed_dist other_dist other_seed'.split(),
+            'type count filtered_count seed_dist other_dist other_seed'.split(),  # noqa: SIM905
             lineterminator=os.linesep)
         remap_counts_writer.writeheader()
-        remap_counts_writer.writerow(dict(type='raw', count=raw_count))
+        remap_counts_writer.writerow({'type': 'raw', 'count': raw_count})
 
         # convert preliminary CSV to SAM, count reads
         with open(samfile, 'w') as sam_f, open(prelim_csv) as prelim_f:
@@ -652,7 +660,7 @@ def remap(fastq1: Path,
         # write consensus sequences and counts
         with open(remap_conseq_csv, 'w') as remap_conseq_file:
             remap_conseq_file.write('region,sequence\n')  # record consensus sequences for later use
-            for refname in new_counts.keys():
+            for refname in new_counts.keys():  # noqa: SIM118
                 # NOTE this is the consensus sequence to which the reads were mapped, NOT the
                 # current consensus!
                 conseq = conseqs.get(refname) or projects.getReference(refname)
@@ -662,8 +670,8 @@ def remap(fastq1: Path,
                            title='remap-final')
 
         # report number of unmapped reads
-        remap_counts_writer.writerow(dict(type='unmapped',
-                                          count=unmapped_count))
+        remap_counts_writer.writerow({'type': 'unmapped',
+                                          'count': unmapped_count})
 
 
 def print_debug_reports(debug_reports, title):
@@ -727,77 +735,148 @@ def map_to_contigs(fastq1,
 
     remap_counts_writer = csv.DictWriter(
         remap_counts_csv,
-        'type count filtered_count seed_dist other_dist other_seed'.split(),
+        'type count filtered_count seed_dist other_dist other_seed'.split(),  # noqa: SIM905
         lineterminator=os.linesep)
     remap_counts_writer.writeheader()
-    remap_counts_writer.writerow(dict(type='raw', count=raw_count))
+    remap_counts_writer.writerow({'type': 'raw', 'count': raw_count})
 
     conseqs = read_contigs(contigs_csv, excluded_seeds)
 
-    # start remapping loop
-    new_counts = Counter()
+    # Track mapped ends on disk so final unmapped FASTQs can be reconciled
+    # after both candidate selection and the discordant-mate rescue.
+    with ExitStack() as stack:
+        tempdir = stack.enter_context(TemporaryDirectory(dir=work_path or None))
+        mapped_mates_db = stack.enter_context(closing(sqlite3.connect(
+            os.path.join(tempdir, 'mapped_mates.sqlite3'))))
+        mapped_mates_db.execute(
+            'CREATE TABLE mapped_mates (qname TEXT PRIMARY KEY, mask INTEGER)')
+        bowtie_discard = stack.enter_context(open(os.devnull, 'w'))
+        # start remapping loop
+        new_counts = Counter()
+        diagnostics = Counter()
 
-    if not conseqs:
-        unmapped_count = raw_count
-    else:
-        unmapped_count = map_to_reference(fastq1,
-                                          fastq2,
-                                          conseqs,
-                                          reffile,
-                                          samfile,
-                                          unmapped1,
-                                          unmapped2,
-                                          bowtie2,
-                                          bowtie2_build,
-                                          raw_count,
-                                          rdgopen,
-                                          rfgopen,
-                                          new_counts,
-                                          stderr,
-                                          callback,
-                                          debug_file_prefix=debug_file_prefix)
-        write_remap_counts(remap_counts_writer, new_counts, title='remap')
+        if conseqs:
+            # Request up to 12 paired placements on every de novo panel.
+            # Saturation is diagnostic and never blocks downstream reporting.
+            denovo_limit = MAX_DENOVO_ALIGNMENTS
+            map_to_reference(fastq1,
+                                              fastq2,
+                                              conseqs,
+                                              reffile,
+                                              samfile,
+                                              bowtie_discard,
+                                              bowtie_discard,
+                                              bowtie2,
+                                              bowtie2_build,
+                                              raw_count,
+                                              rdgopen,
+                                              rfgopen,
+                                              new_counts,
+                                              stderr,
+                                              callback,
+                                              debug_file_prefix=debug_file_prefix,
+                                              max_alignments=denovo_limit,
+                                              threads=DENOVO_BOWTIE_THREADS)
+            best_samfile = samfile + '.best'
+            with open(samfile) as source, open(best_samfile, 'w') as target:
+                accepted_counts = select_best_pairs(
+                    source, target, limit=denovo_limit,
+                    diagnostics=diagnostics)
+            os.replace(best_samfile, samfile)
+            if diagnostics['at_report_limit']:
+                logger.warning(
+                    "%d pairs reached the Bowtie2 -k %d reporting limit; "
+                    "additional placements may have been omitted.",
+                    diagnostics['at_report_limit'], denovo_limit)
+            if diagnostics['discarded_mapped_pairs']:
+                logger.warning(
+                    "Excluded %d mapped pairs with no usable or safe "
+                    "paired alignment from de novo remapping.",
+                    diagnostics['discarded_mapped_pairs'])
+            if diagnostics['incomplete_pair_groups']:
+                logger.warning(
+                    "%d Bowtie2 QNAME groups contained an odd number of "
+                    "SAM records; unpaired trailing records were discarded.",
+                    diagnostics['incomplete_pair_groups'])
+            if diagnostics['oversized_pair_groups']:
+                logger.warning(
+                    "%d read pairs exceeded the de novo per-pair SAM record "
+                    "memory limit; their alignments were discarded rather than "
+                    "truncated into misleading mapping support.",
+                    diagnostics['oversized_pair_groups'])
+                remap_counts_writer.writerow({
+                    'type': 'multimap-oversized-pairs',
+                    'count': diagnostics['oversized_pair_groups']})
+            new_counts.clear()
+            new_counts.update(accepted_counts)
+            write_remap_counts(remap_counts_writer, new_counts, title='remap')
 
-    # generate SAM CSV output
-    remap_writer = csv.DictWriter(remap_csv, SAM_FIELDS, lineterminator=os.linesep)
-    remap_writer.writeheader()
-    if new_counts:
-        splitter = MixedReferenceSplitter(work_path)
-        split_counts = Counter()
-        # At least one read was mapped, so samfile has relevant data
-        with open(samfile) as f:
-            for fields in splitter.split(f):
-                write_remap_row(remap_writer, fields)
-        for rname, (split_file1, split_file2) in splitter.splits.items():
-            refseqs = {rname: conseqs[rname]}
-            unmapped_count += map_to_reference(split_file1.name,
-                                               split_file2.name,
-                                               refseqs,
-                                               reffile,
-                                               samfile,
-                                               unmapped1,
-                                               unmapped2,
-                                               bowtie2,
-                                               bowtie2_build,
-                                               raw_count,
-                                               rdgopen,
-                                               rfgopen,
-                                               split_counts,
-                                               stderr,
-                                               callback)
-            new_counts.update(split_counts)
-            with open(samfile, 'r') as f:
-                for fields in splitter.walk(f):
-                    write_remap_row(remap_writer, fields)
+        # Always expose the saturation count as sample-level output metadata,
+        # including zero. Saturation is not proof of a missed best alignment.
+        remap_counts_writer.writerow({
+            'type': 'multimap-capped-pairs',
+            'count': diagnostics['at_report_limit']})
 
-    write_contig_sequences(conseqs, remap_conseq_csv)
-    write_remap_counts(remap_counts_writer,
-                       new_counts,
-                       title='remap-final')
+        # generate SAM CSV output
+        remap_writer = csv.DictWriter(remap_csv, SAM_FIELDS, lineterminator=os.linesep)
+        remap_writer.writeheader()
+        unique_mapped_mates = 0
+        mapped_fragment_counts = Counter()
+        if new_counts:
+            splitter = MixedReferenceSplitter(work_path)
+            split_counts = Counter()
+            # At least one read was mapped, so samfile has relevant data
+            with open(samfile) as f:
+                unique_mapped_mates += write_reported_pairs(
+                    splitter.split(f), remap_writer,
+                    fragment_counts=mapped_fragment_counts,
+                    mapped_mates_db=mapped_mates_db)
+            for rname, (split_file1, split_file2) in splitter.splits.items():
+                refseqs = {rname: conseqs[rname]}
+                map_to_reference(split_file1.name,
+                                                   split_file2.name,
+                                                   refseqs,
+                                                   reffile,
+                                                   samfile,
+                                                   bowtie_discard,
+                                                   bowtie_discard,
+                                                   bowtie2,
+                                                   bowtie2_build,
+                                                   raw_count,
+                                                   rdgopen,
+                                                   rfgopen,
+                                                   split_counts,
+                                                   stderr,
+                                                   callback)
+                new_counts.update(split_counts)
+                with open(samfile, 'r') as f:
+                    unique_mapped_mates += write_reported_pairs(
+                        splitter.walk(f), remap_writer,
+                        fragment_counts=mapped_fragment_counts,
+                        mapped_mates_db=mapped_mates_db)
 
-    # report number of unmapped reads
-    remap_counts_writer.writerow(dict(type='unmapped',
-                                      count=unmapped_count))
+        write_contig_sequences(conseqs, remap_conseq_csv)
+        write_remap_counts(remap_counts_writer,
+                           new_counts,
+                           title='remap-final')
+        # A reported alignment is a placement; a fragment is an original
+        # read pair, even if it has multiple equally best placements.
+        # Count mapped ends on excluded contigs too: they were mapped,
+        # though they are intentionally absent from remap.csv.
+        remap_counts_writer.writerow({
+            'type': 'remap-fragments',
+            'count': (mapped_fragment_counts['two_mates'] +
+                      mapped_fragment_counts['one_mate'])})
+
+        if unique_mapped_mates > raw_count:
+            raise ValueError('Distinct mapped read-end count exceeds raw input')
+        remap_counts_writer.writerow({
+            'type': 'unmapped', 'count': raw_count - unique_mapped_mates})
+
+
+        write_final_unmapped_fastqs(
+            fastq1, fastq2, unmapped1, unmapped2, mapped_mates_db,
+            gzipped=gzip)
 
 
 def find_bowtie2():
@@ -814,8 +893,91 @@ def write_contig_sequences(conseqs, remap_conseq_csv):
         # NOTE this is the contig sequence to which the reads were mapped, NOT the
         # current consensus!
         if is_reported_region(contig_name):
-            writer.writerow(dict(region=contig_name,
-                                 sequence=contig_seq))
+            writer.writerow({'region': contig_name,
+                                 'sequence': contig_seq})
+
+
+def write_final_unmapped_fastqs(fastq1, fastq2, unmapped1, unmapped2,
+                                mapped_mates_db, gzipped=False):
+    """Write original read ends without a mapped placement.
+
+    The database includes mapped ends on excluded contigs, which are
+    excluded from reports but still mapped. Stream original FASTQs without
+    loading read names or sequences into memory; preserve bases/qualities.
+    """
+    opener = gzip_lib.open if gzipped else open
+
+    def record(fastq):
+        lines = list(islice(fastq, 4))
+        if lines and len(lines) != 4:
+            raise ValueError('Truncated original FASTQ record')
+        return lines
+
+    def name(lines):
+        header = lines[0].split()[0]
+        if not header.startswith('@'):
+            raise ValueError('Invalid original FASTQ read name')
+        qname = header[1:]
+        if qname.endswith(('/1', '/2')):
+            qname = qname[:-2]
+        return qname
+
+    with opener(fastq1, 'rt') as input1, opener(fastq2, 'rt') as input2:
+        while True:
+            first, second = record(input1), record(input2)
+            if not first and not second:
+                return
+            if not first or not second:
+                raise ValueError('Original paired FASTQs have unequal lengths')
+            qname = name(first)
+            if name(second) != qname:
+                raise ValueError('Original paired FASTQs have mismatched names')
+            result = mapped_mates_db.execute(
+                'SELECT mask FROM mapped_mates WHERE qname = ?', (qname,)
+            ).fetchone()
+            mapped = result[0] if result is not None else 0
+            if not mapped & 1:
+                unmapped1.writelines(first)
+            if not mapped & 2:
+                unmapped2.writelines(second)
+
+
+def write_reported_pairs(rows, remap_writer, fragment_counts=None,
+                         mapped_mates_db=None):
+    """Write remap rows and count mapped read ends and fragments in O(1) memory.
+
+    The SAM stream from Bowtie2 (and each restricted rescue run) is grouped
+    by QNAME, with mate records adjacent. The initial and rescue streams
+    contain disjoint original pairs: the rescue is only attempted when no
+    proper paired placement was accepted. Each QNAME is therefore counted
+    once within its stream, regardless of the number of contig hypotheses.
+    """
+    unique_mapped_mates = 0
+    for _, group in groupby(rows, key=lambda fields: fields[0]):
+        mapped_mates = 0
+        for fields in group:
+            if not is_unmapped_read(fields[1]):
+                flags = int(fields[1])
+                if flags & SAM_FLAG_IS_FIRST_SEGMENT:
+                    mapped_mates |= 1
+                if flags & 0x80:  # second segment in the pair
+                    mapped_mates |= 2
+            # The output filter is independent of the mapped-end accounting.
+            # Excluded contigs supply mapping evidence but no report rows.
+            if is_reported_region(fields[2]):
+                write_remap_row(remap_writer, fields)
+        unique_mapped_mates += bool(mapped_mates & 1) + bool(mapped_mates & 2)
+        if mapped_mates_db is not None and mapped_mates:
+            mapped_mates_db.execute(
+                'INSERT INTO mapped_mates(qname, mask) VALUES (?, ?) '
+                'ON CONFLICT(qname) DO UPDATE SET mask = mask | excluded.mask',
+                (_, mapped_mates))
+        if fragment_counts is not None:
+            if mapped_mates == 3:
+                fragment_counts['two_mates'] += 1
+            elif mapped_mates:
+                fragment_counts['one_mate'] += 1
+    return unique_mapped_mates
 
 
 def write_remap_row(remap_writer, fields):
@@ -857,7 +1019,7 @@ def read_contigs(contigs_csv, excluded_seeds=None):
                 contig_group.append(projects.getReference(group_ref_name))
             contig_group.append(str(i))
             group_seq = contig_group[0]
-            agroup, acontig, score = align_it(group_seq,
+            agroup, acontig, _score = align_it(group_seq,
                                               contig_seq,
                                               gap_open_penalty,
                                               gap_extend_penalty,
@@ -893,6 +1055,23 @@ def get_contig_name(prefix, ref_name, is_match, is_reversed, excluded_seeds=None
     elif not is_match:
         name += '-' + PARTIAL_CONTIG_SUFFIX
     return name
+
+
+def get_contig_read_count(prefix, ref_name, match_fraction, counts):
+    """Find remap support using the remapper's own exact contig names.
+
+    The stitched CSV does not retain which seeds were excluded. Match
+    both naming variants, but do not choose between conflicting keys.
+    Unknown counts are None; zero is a genuine recorded count.
+    """
+    is_match = match_fraction >= 0.25
+    is_reversed = match_fraction < 0
+    names = {
+        get_contig_name(prefix, ref_name, is_match, is_reversed),
+        get_contig_name(prefix, ref_name, is_match, is_reversed, {ref_name}),
+    }
+    present = [name for name in names if name in counts]
+    return counts[present[0]] if len(present) == 1 else None
 
 
 def convert_prelim(prelim_csv,
@@ -944,9 +1123,9 @@ def convert_prelim(prelim_csv,
     for refname, (filtered_count, count) in sorted(ref_counts.items()):
         # report preliminary counts to file
         remap_counts_writer.writerow(
-            dict(type='prelim %s' % refname,
-                 count=count,
-                 filtered_count=filtered_count))
+            {'type': 'prelim %s' % refname,
+                 'count': count,
+                 'filtered_count': filtered_count})
         if refname == '*':
             continue
         refgroup = projects.getSeedGroup(refname)
@@ -955,8 +1134,7 @@ def convert_prelim(prelim_csv,
         if filtered_count > best_count:
             refgroups[refgroup] = (refname, filtered_count)
 
-    seed_counts = {best_ref: best_count
-                   for best_ref, best_count in refgroups.values()}
+    seed_counts = dict(refgroups.values())
     return seed_counts
 
 
@@ -975,7 +1153,9 @@ def map_to_reference(fastq1,
                      new_counts,
                      stderr,
                      callback,
-                     debug_file_prefix=None):
+                     debug_file_prefix=None,
+                     max_alignments=1,
+                     threads=1):
     """ Map a pair of FASTQ files to a set of reference sequences.
 
     @param fastq1: FASTQ file with the forward reads
@@ -1000,8 +1180,8 @@ def map_to_reference(fastq1,
         file and the output SAM file.
     """
     # generate reference file from current set of consensus sequences
-    outfile = open(reffile, 'w')
-    for region, conseq in refseqs.items():
+    outfile = open(reffile, 'w')  # noqa: SIM115
+    for region, conseq in refseqs.items():  # noqa: FURB122
         outfile.write('>%s\n%s\n' % (region, conseq))
     outfile.close()
 
@@ -1024,7 +1204,15 @@ def map_to_reference(fastq1,
                    '--no-hd',  # no header lines (start with @)
                    '--local',
                    '-X', '1200',
-                   '-p', '1']
+                   '-p', str(threads)]
+    if threads > 1:
+        # Preserve consecutive QNAME groups required by both SAM pairing
+        # and per-fragment fractional-depth accounting.
+        bowtie_args.append('--reorder')
+    if max_alignments is None:
+        bowtie_args.append('-a')
+    elif max_alignments > 1:
+        bowtie_args.extend(['-k', str(max_alignments)])
 
     new_counts.clear()
     unmapped_count = 0
@@ -1032,19 +1220,25 @@ def map_to_reference(fastq1,
     with open(samfile, 'w') as f:
         # write SAM header
         f.write('@HD\tVN:1.0\tSO:unsorted\n')
-        for rname, refseq in refseqs.items():
+        for rname, refseq in refseqs.items():  # noqa: FURB122
             f.write('@SQ\tSN:%s\tLN:%d\n' % (rname, len(refseq)))
         f.write('@PG\tID:bowtie2\tPN:bowtie2\tVN:2.2.3\tCL:""\n')
 
-        # capture stdout stream to count reads before writing to file
+        # -k may produce several alignments for one original pair. Progress
+        # must count original reads, not multiplied placement records.
+        original_reads_processed = 0
+        previous_qname = None
         for i, line in enumerate(bowtie2.yield_output(bowtie_args, stderr=stderr)):
-            if callback and i % 1000 == 0:
-                callback(progress=i)  # progress monitoring in GUI
-
-            f.write(line)
-
             items = line.split('\t')
             qname, bitflag, rname, _, _, _, _, _, _, seq, qual = items[:11]
+            if max_alignments != 1 and qname != previous_qname:
+                original_reads_processed += 2
+                previous_qname = qname
+            if callback and i % 1000 == 0:
+                progress = (original_reads_processed if max_alignments != 1
+                            else i)
+                callback(progress=min(progress, raw_count))
+            f.write(line)
 
             if is_unmapped_read(bitflag):
                 # did not map to any reference
@@ -1127,6 +1321,7 @@ class MixedReferenceSplitter(object):
         for field in fields[11:]:
             if field.startswith('AS:i:'):
                 return int(field[5:])
+        return None
 
     def get_split_file_name(self, refname, direction):
         suffix = '_R1.fastq' if direction == 1 else '_R2.fastq'
@@ -1193,7 +1388,7 @@ def find_top_token(base_counts):
             top_count = count
         elif count < top_count:
             break
-        if token < top_token:
+        if token < top_token:  # noqa: PLR1730
             top_token = token
     if top_token == 'N':
         top_token = None

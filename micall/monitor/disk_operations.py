@@ -41,14 +41,14 @@ def wait_for_retry(attempt_count, operation_name, start_time):
             "Disk operation %s failed, waiting %s before retrying.",
             operation_name,
             delay,
-            exc_info=True,
+            exc_info=True,  # noqa: LOG014
         )
     else:
         logger.info(
             "Disk operation %s failed, waiting %s before retrying.",
             operation_name,
             delay,
-            exc_info=True,
+            exc_info=True,  # noqa: LOG014
         )
     sleep(delay.total_seconds())
 

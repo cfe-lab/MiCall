@@ -1,3 +1,4 @@
+#! /usr/bin/env python3
 import typing
 from typing import Dict, Tuple, List, Set, Iterable, NoReturn, Sequence, Union
 from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter, FileType
@@ -47,7 +48,7 @@ class SmoothCoverage(Coverage):
         groups = []
         group_y = None
         group_size = 0
-        for y in ys + [-1]:
+        for y in [*ys, -1]:
             if group_size != 0 and not group_y*0.9 <= y <= group_y*1.1:
                 groups.append((group_y, group_size))
                 group_size = 0
@@ -64,7 +65,7 @@ class SmoothCoverage(Coverage):
         d = draw.Group(transform="translate({} {})".format(x, y))
         yscale = self.h / max(y for y, count in self.coverage_groups)
         pos = 0
-        for y, count in self.coverage_groups:
+        for y, count in self.coverage_groups:  # noqa: PLR1704
             if y != 0:
                 d.append(draw.Rectangle(a+(pos*xscale),
                                         self.h//2-1,
@@ -111,7 +112,7 @@ class ConcordanceLine(SmoothCoverage):
         p = draw.Path(stroke=self.color, stroke_width=1, fill='none')
         yscale = self.h / 100
         pos = 0
-        for y, count in self.coverage_groups:
+        for y, count in self.coverage_groups:  # noqa: PLR1704
             if pos == 0:
                 p.M(a, self.h//2-1 + y*yscale)
                 pos += count
@@ -400,6 +401,16 @@ def build_coverage_figure(genome_coverage_csv, blast_csv=None, use_concordance=F
     return f
 
 
+def close_alive_set(alive_set: Set[int], parent_graph: Dict[int, List[int]]) -> None:
+    """Include all ancestors, even through cycles, without revisiting nodes."""
+    frontier = list(alive_set)
+    while frontier:
+        for parent in parent_graph.get(frontier.pop(), ()):
+            if parent not in alive_set:
+                alive_set.add(parent)
+                frontier.append(parent)
+
+
 def plot_stitcher_coverage(logs: Iterable[events.EventType], genome_coverage: Path):
     with ReferencefullStitcherContext.stage():
         f = build_stitcher_figure(logs)
@@ -434,26 +445,32 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
     lstrip_map: Dict[int, int] = {}
     rstrip_map: Dict[int, int] = {}
 
-    def remove_intermediate_edges(graph):
-        tr_cl = transitive_closure(graph)
+    def remove_intermediate_edges_from_transitive_closure(graph):
+        # This input is already a transitive closure; recomputing it
+        # repeatedly traverses every path for no additional information.
+        reachable = {node: set(descendants) for node, descendants in graph.items()}
         ret = {}
         for parent, children in graph.items():
-            lst = []
-            for child in children:
-                if all(other not in tr_cl.get(child, []) for other in children):
-                    lst.append(child)
-            ret[parent] = lst
+            siblings = set(children)
+            ret[parent] = [
+                child for child in children
+                if siblings.isdisjoint(reachable.get(child, set()))
+            ]
         return ret
 
     def remove_transitive_edges(graph):
-        tr_cl = transitive_closure(graph)
+        reachable = {
+            node: set(descendants)
+            for node, descendants in transitive_closure(graph).items()
+        }
         ret = {}
         for parent, children in graph.items():
             lst = []
             for child in children:
-                is_transitive = any(child in tr_cl.get(other_node, [])
-                                    for other_node in children
-                                    if other_node != child)
+                is_transitive = any(
+                    child in reachable.get(other, set())
+                    for other in children if other != child
+                )
                 if not is_transitive:
                     lst.append(child)
             ret[parent] = lst
@@ -470,11 +487,17 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
         return ret
 
     def get_transitive_children(recur, lst, graph, current):
-        for child in graph.get(current, []):
-            if child not in recur:
+        # Explicit depth-first traversal preserves child order without
+        # recursion depth or the cost of revisiting shared ancestors.
+        stack = [iter(graph.get(current, ()))]
+        while stack:
+            child = next(stack[-1], None)
+            if child is None:
+                stack.pop()
+            elif child not in recur:
                 recur.add(child)
                 lst.append(child)
-                get_transitive_children(recur, lst, graph, child)
+                stack.append(iter(graph.get(child, ())))
 
     def transitive_closure(graph):
         ret = {}
@@ -561,7 +584,7 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
             yield from hit_to_insertions(contig, hit)
 
     def record_initial_hit(contig: GenotypedContig, hits: Sequence[CigarHit]):
-        insertions = [gap for gap in hits_to_insertions(contig, hits)]
+        insertions = list(hits_to_insertions(contig, hits))
         unaligned_map[contig.id] = insertions
 
     for event in logs:
@@ -582,7 +605,7 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
         elif isinstance(event, events.NoRef):
             record_bad_contig(event.contig, unknown)
             record_alive(event.contig)
-        elif isinstance(event, events.ZeroHits):
+        elif isinstance(event, events.ZeroHits):  # noqa: SIM114
             record_bad_contig(event.contig, anomaly)
             anomaly_data_map[event.contig.id] = event
             record_alive(event.contig)
@@ -641,19 +664,13 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
             pass
         else:
             _x: NoReturn = event
-            raise RuntimeError(f"Unrecognized action or event: {event}")
+            raise RuntimeError(f"Unrecognized action or event: {event}")  # noqa: TRY004
 
     notransitive_parent_graph = remove_transitive_edges(complete_parent_graph)
     nodup_parent_graph = remove_duplicate_edges(notransitive_parent_graph)
 
-    # Close alive set by parents
-    def extend_alive(contig_id):
-        alive_set.add(contig_id)
-        for parent_id in nodup_parent_graph.get(contig_id, []):
-            extend_alive(parent_id)
-
-    for contig_id in alive_set.copy():
-        extend_alive(contig_id)
+    # Include the ancestry of every retained contig exactly once.
+    close_alive_set(alive_set, nodup_parent_graph)
 
     parent_graph: Dict[int, List[int]] = {}
     for contig_id in nodup_parent_graph:
@@ -666,13 +683,13 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
     children_graph = inverse_graph(parent_graph)
     transitive_parent_graph = transitive_closure(parent_graph)
     transitive_children_graph = transitive_closure(children_graph)
-    reduced_parent_graph = remove_intermediate_edges(transitive_parent_graph)
-    sorted_roots = list(sorted(parent_id for
+    reduced_parent_graph = remove_intermediate_edges_from_transitive_closure(transitive_parent_graph)
+    sorted_roots = sorted(parent_id for
                                parent_id in contig_map
-                               if parent_id not in parent_graph))
-    sorted_sinks = list(sorted(child_id for
+                               if parent_id not in parent_graph)
+    sorted_sinks = sorted(child_id for
                                child_id in contig_map
-                               if child_id not in children_graph))
+                               if child_id not in children_graph)
 
     lstrip_set = set(lstrip_map.keys())
     rstrip_set = set(rstrip_map.keys())
@@ -682,17 +699,18 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
             morphism_graph[parents[0]] = [contig_id]
 
     transitive_morphism_graph = transitive_closure(morphism_graph)
-    reduced_morphism_graph = remove_intermediate_edges(transitive_morphism_graph)
+    reduced_morphism_graph = remove_intermediate_edges_from_transitive_closure(transitive_morphism_graph)
     eqv_morphism_graph = reflexive_closure(symmetric_closure(transitive_morphism_graph))
 
     for contig_id, parents in parent_graph.items():
         if len(parents) > 1:
             children_join_points.append(contig_id)
 
-    def set_query_position(contig_id: int) -> None:
-        contig = contig_map[contig_id]
-        children_ids = children_graph.get(contig.id, [])
+    positioned = set()
 
+    def set_query_position(contig_id: int) -> None:
+        positioned.add(contig_id)
+        contig = contig_map[contig_id]
         def copy_from_parent(contig: AlignedContig, parent_id: int) -> None:
             if parent_id in query_position_map:
                 (original_q_st, original_q_ei) = query_position_map[parent_id]
@@ -706,7 +724,7 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
                 else:
                     query_position_map[contig_id] = query_position_map[parent_id]
 
-        if contig_id not in query_position_map:
+        if contig_id not in query_position_map:  # noqa: SIM102
             if isinstance(contig, AlignedContig):
                 regular_parents_ids = parent_graph.get(contig_id, [])
                 regular_parents_ids = [name for name in regular_parents_ids if name in query_position_map]
@@ -718,11 +736,15 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
                 else:
                     query_position_map[contig_id] = (contig.alignment.q_st, contig.alignment.q_ei)
 
-        for child_id in children_ids:
-            set_query_position(child_id)
-
-    for contig_id in sorted_roots:
-        set_query_position(contig_id)
+    # Children are handled once in depth-first order, even with shared
+    # ancestry or cyclic graph edges.
+    visit = list(reversed(sorted_roots))
+    while visit:
+        current_id = visit.pop()
+        if current_id in positioned:
+            continue
+        set_query_position(current_id)
+        visit.extend(reversed(children_graph.get(current_id, [])))
 
     def copy_takes_one_side(edge_table, overlap_xtake_map, overlap_xparent_map, overlap_xsibling, xstrip_set):
         for parent in edge_table:
@@ -919,11 +941,12 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
 
         if gap.query_length > 0:
             return gap
+        return None
 
     def collect_gaps(root: int, children_ids: List[int]):
         all_children = [contig_map[name] for name in children_ids]
         children = [child for child in all_children if isinstance(child, AlignedContig)]
-        for name in unaligned_map:
+        for name in unaligned_map:  # noqa: PLC0206
             if reduced_parent_graph.get(name, [name]) == [root]:
                 for gap in unaligned_map[name]:
                     carved = carve_gap(gap, children)
@@ -949,9 +972,9 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
         children = final_children_mapping[root]
         unaligned_children = carved_unaligned_parts.get(root, [])
         todo = children + unaligned_children
-        todo = list(sorted(todo, key=lambda name: query_position_map.get(name, (-1, -1))))
+        todo = sorted(todo, key=lambda name: query_position_map.get(name, (-1, -1)))
         current_group = []
-        for child_id in todo + [None]:
+        for child_id in [*todo, None]:
             if child_id in unaligned_children:
                 coords = query_position_map[child_id]
                 current_group.append(coords)
@@ -973,7 +996,7 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
         name_map[root] = f"{i + 1}"
 
         todo_ids = children + unaligned_children
-        todo_ids = list(sorted(todo_ids, key=lambda name: query_position_map.get(name, (-1, -1))))
+        todo_ids = sorted(todo_ids, key=lambda name: query_position_map.get(name, (-1, -1)))
         for k, child_id in enumerate(todo_ids):
             if len(todo_ids) > 1:
                 name_map[child_id] = f"{i + 1}.{k + 1}"
@@ -981,7 +1004,7 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
                 name_map[child_id] = f"{i + 1}"
 
         for bad_id in bad_contigs:
-            if bad_id not in children:
+            if bad_id not in children:  # noqa: SIM102
                 if bad_id in transitive_parent_graph \
                    and root in transitive_parent_graph[bad_id]:
                     k += 1
@@ -1073,7 +1096,7 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
             name = name_map[part.id] if labels else None
             height = 20 if labels else 1
             elevation = 1 if labels else -20
-            (a_r_st, a_r_ei, f_r_st, f_r_ei) = get_contig_coordinates(part)
+            (a_r_st, a_r_ei, _f_r_st, _f_r_ei) = get_contig_coordinates(part)
 
             if isinstance(part, AlignedContig) and part.strand == "reverse":
                 tmp = a_r_st
@@ -1125,7 +1148,7 @@ def build_stitcher_figure(logs: Iterable[events.EventType]) -> Figure:
 
     landmark_reader = LandmarkReader.load()
     figure = Figure()
-    for group_ref in group_refs:
+    for group_ref in group_refs:  # noqa: PLC0206
         try:
             if group_ref is not None:
                 landmarks = landmark_reader.get_landmarks(group_ref)
@@ -1583,7 +1606,7 @@ def summarize_figure(figure: Figure, is_concordance=False):
                 continue
             span_text = getattr(span.label, 'text', span.label) or ''
             summary.write(span_text)
-            color = getattr(span, 'color')
+            color = getattr(span, 'color')  # noqa: B009
             if span.a or span.b:
                 if color != 'none':
                     summary.write(f'[{span.a}-{span.b}]')

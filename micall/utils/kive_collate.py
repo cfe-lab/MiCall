@@ -16,6 +16,7 @@ DOWNLOADED_RESULTS = [
     'conseq_csv',
     'conseq_all_csv',
     'conseq_region_csv',
+    'conseq_ins_csv',
     'concordance_csv',
     'concordance_seed_csv',
     'insertions_csv',
@@ -66,7 +67,8 @@ def get_output_filename(output_name: str) -> str:
     return '.'.join(output_name.rsplit('_', 1))
 
 
-def extract_csv(source: TextIO, target: TextIO, sample_name: str, source_count: int) -> int:
+def extract_csv(source: TextIO, target: TextIO, sample_name: str, source_count: int,
+                header: list[str] | None = None) -> int:
     reader = csv.DictReader(source)
     fieldnames = reader.fieldnames
     if fieldnames is None:
@@ -75,6 +77,12 @@ def extract_csv(source: TextIO, target: TextIO, sample_name: str, source_count: 
     has_sample = 'sample' in fieldnames
     if not has_sample:
         fieldnames.insert(0, 'sample')
+    if header is not None:
+        if source_count == 0:
+            header[:] = fieldnames
+        elif set(header) != set(fieldnames):
+            raise ValueError(f'Incompatible CSV columns for sample {sample_name}: {fieldnames!r}; expected {header!r}.')
+        fieldnames = header
     writer = csv.DictWriter(target, fieldnames, lineterminator='\n')
     if source_count == 0:
         writer.writeheader()
@@ -87,6 +95,8 @@ def extract_csv(source: TextIO, target: TextIO, sample_name: str, source_count: 
 
 def extract_fasta(source: TextIO, target: TextIO, sample_name: str) -> int:
     for line in source:
+        if not line.endswith(('\n', '\r')):
+            line += '\n'
         if line.startswith('>'):
             target.write(f'>{sample_name},{line[1:]}')
         else:
@@ -110,10 +120,14 @@ def extract_coverage_maps(sample_names: list[str], scratch_path: Path, results_p
                 for source_info in source_tar:
                     filename = os.path.basename(source_info.name)
                     target_path = coverage_path / f'{sample_name}.{filename}'
+                    if source_info.isdir():
+                        continue
+                    if not source_info.isfile():
+                        raise ValueError(f'Unsupported archive member {source_info.name!r}.')
                     source = source_tar.extractfile(source_info)
                     if source is None:
-                        continue
-                    with source, open(target_path, 'wb') as target:
+                        raise ValueError(f'Cannot read archive member {source_info.name!r}.')
+                    with source, open(target_path, 'xb') as target:
                         shutil.copyfileobj(source, target)
         except FileNotFoundError:
             logger.debug('Missing coverage_maps.tar for sample %s at %s.', sample_name, source_path)
@@ -135,10 +149,14 @@ def extract_archive(sample_names: list[str], scratch_path: Path, results_path: P
                 for source_info in source_tar:
                     filename = os.path.basename(source_info.name)
                     target_path = sample_target_path / filename
+                    if source_info.isdir():
+                        continue
+                    if not source_info.isfile():
+                        raise ValueError(f'Unsupported archive member {source_info.name!r}.')
                     source = source_tar.extractfile(source_info)
                     if source is None:
-                        continue
-                    with source, open(target_path, 'wb') as target:
+                        raise ValueError(f'Cannot read archive member {source_info.name!r}.')
+                    with source, open(target_path, 'xb') as target:
                         shutil.copyfileobj(source, target)
                 remove_empty_directory(sample_target_path)
         except FileNotFoundError:
@@ -209,6 +227,7 @@ def copy_outputs(sample_names: list[str], scratch_path: Path, results_path: Path
             continue
 
         source_count = 0
+        header: list[str] = []
         filename = get_output_filename(output_name)
         target_path = results_path / filename
         with target_path.open('w', encoding='utf-8', newline='') as target:
@@ -220,7 +239,7 @@ def copy_outputs(sample_names: list[str], scratch_path: Path, results_path: Path
                     if output_name.endswith('_fasta'):
                         source_count += extract_fasta(source, target, sample_name)
                     else:
-                        source_count += extract_csv(source, target, sample_name, source_count)
+                        source_count += extract_csv(source, target, sample_name, source_count, header)
         if source_count == 0 and target_path.exists():
             target_path.unlink()
             logger.debug('Removed empty collated output %s.', target_path)
@@ -234,7 +253,7 @@ def configure_logging(args: argparse.Namespace) -> None:
     elif args.debug:
         level = logging.DEBUG
     else:
-        level = logging.WARN
+        level = logging.WARNING
 
     logger.setLevel(level)
     logging.basicConfig(level=level,
@@ -248,7 +267,7 @@ def parse_args(args: Sequence[str] | None = None) -> argparse.Namespace:
     verbosity_group.add_argument('--debug', action='store_true', help='Maximum output verbosity.')
     verbosity_group.add_argument('--quiet', action='store_true', help='Minimize output verbosity.')
     verbosity_group.add_argument('--no-verbose', action='store_true', help='Normal output verbosity.', default=True)
-    parser.add_argument('--inputs', nargs='*', type=Path, required=True,
+    parser.add_argument('--inputs', nargs='+', type=Path, required=True,
                         help='Input run outputs followed by the metadata manifest.')
     parser.add_argument('output', type=Path,
                         help='Output tar file path for collated results.')
@@ -269,6 +288,7 @@ def stage_inputs_by_sample(run_outputs: Sequence[Path], metadata_csv: Path, scra
     logger.info('Loaded %d metadata rows with %d run outputs.', len(rows), len(run_outputs))
 
     sample_names: set[str] = set()
+    seen_indices: set[int] = set()
     for row_number, row in enumerate(rows, start=2):
         index_text = row.get('index', '')
         try:
@@ -287,6 +307,9 @@ def stage_inputs_by_sample(run_outputs: Sequence[Path], metadata_csv: Path, scra
         if file_index < 0 or file_index >= len(run_outputs):
             raise ValueError(
                 f'Invalid run_outputs index {file_index} in metadata manifest row {row_number}.')
+        if file_index in seen_indices:
+            raise ValueError(f'Duplicate run_outputs index {file_index} in metadata manifest row {row_number}.')
+        seen_indices.add(file_index)
         if not sample_name:
             raise ValueError(f'Metadata manifest row {row_number} has empty sample value.')
         if (Path(sample_name).name != sample_name or
@@ -312,6 +335,9 @@ def stage_inputs_by_sample(run_outputs: Sequence[Path], metadata_csv: Path, scra
                 f'for sample {sample_name!r}.')
         shutil.copyfile(source_path, target_path)
         sample_names.add(sample_name)
+
+    if seen_indices != set(range(len(run_outputs))):
+        raise ValueError('Metadata manifest must reference every run output exactly once.')
 
     logger.info('Prepared scratch staging for %d unique samples.', len(sample_names))
     return sorted(sample_names)

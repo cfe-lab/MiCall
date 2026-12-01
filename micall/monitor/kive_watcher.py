@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import tarfile
+import tempfile
 from collections import namedtuple
 from csv import DictWriter, DictReader
 from datetime import datetime, timedelta
@@ -24,10 +25,11 @@ from kiveapi import KiveAPI, KiveClientException, KiveRunFailedException
 import urllib3
 
 from micall.drivers.run_info import parse_read_sizes
-from micall.monitor.types import Batch, ALLOWED_GROUPS, Item, PipelineType, PIPELINE_GROUPS, Run, RunDataset, RunCreationDataset, ConfigInterface
+from micall.monitor.types import Batch, ALLOWED_GROUPS, Item, PipelineType, PIPELINE_GROUPS, Run, RunDataset, DatasetReference, RunCreationDataset, ConfigInterface
 from micall.monitor.sample_watcher import SampleWatcher, FolderWatcher
 from micall.monitor.find_groups import SampleGroup, find_groups
 from micall.monitor import disk_operations
+from micall.utils.kive_collate import DOWNLOADED_RESULTS, get_output_filename
 from micall.utils.check_sample_sheet import check_sample_name_consistency
 from micall.utils.list_fastq_files import find_fastq_source_folder, list_fastq_file_names
 from miseqinteropreader.error_metrics_parser import write_phix_csv
@@ -41,51 +43,6 @@ MINIMUM_RETRY_WAIT = timedelta(seconds=5)
 MAXIMUM_RETRY_WAIT = timedelta(days=1)
 MAXIMUM_RETRY_TIME = timedelta(days=1)
 MAX_RUN_NAME_LENGTH = 60
-DOWNLOADED_RESULTS = ['remap_counts_csv',
-                      'conseq_csv',
-                      'conseq_all_csv',
-                      'conseq_region_csv',
-                      'concordance_csv',
-                      'concordance_seed_csv',
-                      'insertions_csv',
-                      'failed_csv',
-                      'nuc_csv',
-                      'amino_csv',
-                      'failed_align_csv',
-                      'g2p_csv',
-                      'g2p_summary_csv',
-                      'coverage_scores_csv',
-                      'coverage_maps_tar',
-                      'cascade_csv',
-                      'mixed_counts_csv',
-                      'mixed_amino_csv',
-                      'mixed_amino_merged_csv',
-                      'resistance_csv',
-                      'mutations_csv',
-                      'nuc_mutations_csv',
-                      'resistance_fail_csv',
-                      'resistance_consensus_csv',
-                      'wg_fasta',
-                      'mid_fasta',
-                      'unstitched_cascade_csv',
-                      'unstitched_conseq_csv',
-                      'unstitched_contigs_csv',
-                      'contigs_csv',
-                      'stitcher_plot_svg',
-                      'alignment_svg',
-                      'alignment_png',
-                      'assembly_fasta',
-                      'genome_coverage_csv',
-                      'genome_coverage_svg',
-                      'genome_concordance_svg',
-                      'read_entropy_csv',
-                      'outcome_summary_csv',  # proviral outputs
-                      'conseqs_primers_csv',
-                      'contigs_primers_csv',
-                      'table_precursor_csv',
-                      'proviral_landscape_csv',
-                      'hivseqinr_results_tar',  # TODO: remove when proviral is finally updated.
-                      'detailed_results_tar']
 
 # noinspection PyArgumentList
 FolderEventType = Enum('FolderEventType', 'ADD_SAMPLE FINISH_FOLDER')
@@ -144,7 +101,7 @@ def find_samples(raw_data_folder: Path,
 
             elapsed = datetime.now() - start_time
             if elapsed >= MAXIMUM_RETRY_TIME:
-                logger.error(
+                logger.error(  # noqa: G201
                     'find_samples failed after %s of retrying; giving up.',
                     elapsed,
                     exc_info=True,
@@ -183,7 +140,7 @@ def compress_old_versions(version_path: Path) -> None:
         # noinspection PyUnresolvedReferences
         zip_name = version_folder.name + '.zip'
         # noinspection PyTypeChecker
-        with open(results_path / zip_name, 'wb') as f:
+        with open(results_path / zip_name, 'wb') as f:  # noqa: SIM117
             with ZipFile(f, 'w', ZIP_DEFLATED) as z:
                 # noinspection PyTypeChecker
                 for folder_path_str, folders, files in os.walk(version_folder):
@@ -262,7 +219,7 @@ def find_sample_groups(run_path: Path, base_calls_path: Path) -> Sequence[Sample
                 continue
 
     except Exception:
-        logger.error("Finding sample groups in %s", run_path, exc_info=True)
+        logger.error("Finding sample groups in %s", run_path, exc_info=True)  # noqa: G201
         disk_operations.write_text(run_path / "errorprocessing",
                                  "Finding sample groups failed.\n")
         sample_groups = []
@@ -322,9 +279,9 @@ def wait_for_retry(attempt_count: int, start_time: datetime) -> None:
     should_log_warning = elapsed >= timedelta(hours=1)
 
     if should_log_warning:
-        logger.warning('Waiting %s before retrying.', delay, exc_info=True)
+        logger.warning('Waiting %s before retrying.', delay, exc_info=True)  # noqa: LOG014
     else:
-        logger.info('Waiting %s before retrying.', delay, exc_info=True)
+        logger.info('Waiting %s before retrying.', delay, exc_info=True)  # noqa: LOG014
     sleep(delay.total_seconds())
 
 
@@ -374,7 +331,7 @@ class KiveWatcher:
             raise RuntimeError("KiveWatcher config is not set.")
         active_count = sum(folder_watcher.active_run_count
                            for folder_watcher in self.folder_watchers.values())
-        return active_count >= self.config.max_active
+        return active_count + len(self.collation_runs) >= self.config.max_active
 
     def is_idle(self) -> bool:
         return not self.folder_watchers
@@ -409,10 +366,8 @@ class KiveWatcher:
         # Populate cached argument metadata when possible.
         self.get_kive_arguments(app_id)
         arguments = self.app_argument_lists.get(app_id)
-        if not arguments:
-            # Tests can pre-seed app_args/app_urls without argument metadata.
-            logger.debug('Skipping collation app signature validation for app %r: argument metadata unavailable.', app_id)
-            return
+        if not arguments or len(arguments) != 2:
+            raise RuntimeError(f'Collation app {app_id} must have exactly one input and one output.')
 
         input_argument = next(
             (arg for arg in arguments
@@ -435,9 +390,9 @@ class KiveWatcher:
             (arg for arg in arguments
              if arg.get('name') == COLLATION_OUTPUT_NAME and arg.get('type') == 'O'),
             None)
-        if output_argument is None:
-            raise RuntimeError(
-                f'Collation app {app_id} is missing required output argument {COLLATION_OUTPUT_NAME!r}.')
+        if (output_argument is None or output_argument.get('position') != 1
+                or output_argument.get('allow_multiple') is not False):
+            raise RuntimeError(f'Collation app {app_id} must have one fixed output named {COLLATION_OUTPUT_NAME!r}.')
 
     def get_kive_container_name(self, app_id: str | int) -> str:
         """ Get the container name for a container app. """
@@ -450,7 +405,7 @@ class KiveWatcher:
     def get_container_version(self, app_id: str | int) -> str:
         """ Get the container version for a container app. """
         full_name = self.get_kive_container_name(app_id)
-        container_name, separator, version = full_name.rpartition(':')
+        _container_name, separator, version = full_name.rpartition(':')
         if not separator:
             # Weird case: no version found. Let's just return the full name.
             logger.warning('No version found in container name %r (id %r)', full_name, app_id)
@@ -473,10 +428,10 @@ class KiveWatcher:
                                                      'batch')
         if batch is None:
             batch = self.kive_retry(
-                lambda: self.session.endpoints.batches.post(json=dict(
-                    name=batch_name,
-                    description=description,
-                    groups_allowed=ALLOWED_GROUPS)))
+                lambda: self.session.endpoints.batches.post(json={
+                    'name': batch_name,
+                    'description': description,
+                    'groups_allowed': ALLOWED_GROUPS}))
 
         ret: Batch = batch  # type: ignore
         folder_watcher.batch = ret
@@ -530,21 +485,21 @@ class KiveWatcher:
         if (self.external_directory_name is None or
                 self.external_directory_path not in filepath.parents):
             dataset = self.session.endpoints.datasets.post(
-                files=dict(dataset_file=source_file),
-                data=dict(name=dataset_name,
-                          description=description,
-                          users_allowed=[],
-                          groups_allowed=ALLOWED_GROUPS))
+                files={'dataset_file': source_file},
+                data={'name': dataset_name,
+                          'description': description,
+                          'users_allowed': [],
+                          'groups_allowed': ALLOWED_GROUPS})
         else:
             external_path = os.path.relpath(filepath,
                                             self.external_directory_path)
             dataset = self.session.endpoints.datasets.post(
-                json=dict(name=dataset_name,
-                          description=description,
-                          externalfiledirectory=self.external_directory_name,
-                          external_path=external_path,
-                          users_allowed=[],
-                          groups_allowed=ALLOWED_GROUPS))
+                json={'name': dataset_name,
+                          'description': description,
+                          'externalfiledirectory': self.external_directory_name,
+                          'external_path': external_path,
+                          'users_allowed': [],
+                          'groups_allowed': ALLOWED_GROUPS})
         return dataset
 
     def add_sample_group(self, base_calls, sample_group):
@@ -615,7 +570,7 @@ class KiveWatcher:
 
                 elapsed = datetime.now() - start_time
                 if elapsed >= MAXIMUM_RETRY_TIME:
-                    logger.error(
+                    logger.error(  # noqa: G201
                         'add_sample_group failed after %s of retrying; giving up.',
                         elapsed,
                         exc_info=True,
@@ -623,6 +578,7 @@ class KiveWatcher:
                     raise
 
                 wait_for_retry(attempt_count, start_time)
+        return None
 
     def add_folder(self, base_calls: str) -> FolderWatcher:
         folder_watcher = FolderWatcher(base_calls, self)
@@ -645,7 +601,7 @@ class KiveWatcher:
                 poll_only_new_runs = any(
                     folder_watcher.has_new_runs
                     for folder_watcher in self.folder_watchers.values())
-                for folder, folder_watcher in self.folder_watchers.items():
+                for folder, folder_watcher in self.folder_watchers.items():  # noqa: PERF102
                     folder_watcher.poll_only_new_runs = poll_only_new_runs
                     folder_watcher.poll_runs()
 
@@ -661,7 +617,7 @@ class KiveWatcher:
 
                 elapsed = datetime.now() - start_time
                 if elapsed >= MAXIMUM_RETRY_TIME:
-                    logger.error(
+                    logger.error(  # noqa: G201
                         'poll_runs failed after %s of retrying; giving up.',
                         elapsed,
                         exc_info=True,
@@ -748,11 +704,10 @@ class KiveWatcher:
                                       folder_watcher: FolderWatcher,
                                       pipeline_group: PipelineType,
                                       results_path: Optional[Path]) -> None:
-        if results_path is not None:
-            if not folder_watcher.active_pipeline_groups:
-                disk_operations.touch(results_path / "done_all_processing")
-                self._remove_folder_state(folder)
-                return
+        if results_path is not None and not folder_watcher.active_pipeline_groups:
+            disk_operations.touch(results_path / "done_all_processing")
+            self._remove_folder_state(folder)
+            return
         if not self.folder_watchers:
             logger.info('No more folders to process.')
 
@@ -764,8 +719,7 @@ class KiveWatcher:
 
         self.validate_collation_app_signature(self.config.micall_collation_pipeline_id)
 
-        input_datasets: list[RunDataset] = []
-        manifest_rows: list[dict[str, str]] = []
+        references: dict[tuple[str, str], str] = {}
         for sample_watcher in folder_watcher.sample_watchers:
             for pipeline_type, run in sample_watcher.runs.items():
                 if PIPELINE_GROUPS[pipeline_type] != pipeline_group:
@@ -774,20 +728,30 @@ class KiveWatcher:
                                                                 pipeline_type)
                 if sample_name is None:
                     continue
-                for run_dataset in run.get('datasets', []):
+                if 'datasets' not in run:
+                    raise RuntimeError(f"Completed run {run['id']} has no dataset list.")
+                for run_dataset in run['datasets']:
                     if run_dataset['argument_type'] != 'O':
                         continue
                     output_name = run_dataset['argument_name']
                     if output_name not in DOWNLOADED_RESULTS:
                         continue
-                    dataset_url: str = run_dataset['dataset']
-                    dataset: RunDataset = self.kive_retry(
-                        lambda: self.session.get(dataset_url).json())
-                    input_index = len(input_datasets)
-                    input_datasets.append(dataset)
-                    manifest_rows.append(dict(index=str(input_index),
-                                              sample=trim_name(sample_name),
-                                              output_name=output_name))
+                    if run_dataset.get('dataset_purged'):
+                        raise RuntimeError(f"Cannot collate purged output {output_name} from run {run['id']}.")
+                    key = (trim_name(sample_name), output_name)
+                    if key in references:
+                        raise RuntimeError(f'Duplicate collation output for sample {key[0]}: {output_name}.')
+                    references[key] = run_dataset['dataset']
+
+        # The binding already provides its dataset URL. No per-file metadata
+        # requests are necessary. Sort for deterministic reuse after restarts.
+        input_datasets: list[DatasetReference] = []
+        manifest_rows: list[dict[str, str]] = []
+        for (sample_name, output_name), dataset_url in sorted(references.items()):
+            manifest_rows.append({'index': str(len(input_datasets)),
+                                  'sample': sample_name,
+                                  'output_name': output_name})
+            input_datasets.append({'url': dataset_url})
 
         manifest_text = StringIO()
         writer = DictWriter(manifest_text,
@@ -806,7 +770,6 @@ class KiveWatcher:
             self.config.micall_collation_pipeline_id,
             {
                 COLLATION_INPUT_NAME: [*input_datasets, manifest_dataset],
-                "some_other_input": manifest_dataset,  # Dummy input to ensure manifest is included in run datasets for easier debugging. Not used by the app.
             },
             f'MiCall collation {pipeline_group.name.lower()} on {folder_watcher.run_name}',
             folder_watcher.batch)
@@ -820,23 +783,6 @@ class KiveWatcher:
             return sample_watcher.sample_group.names[1]
         return sample_watcher.sample_group.names[0]
 
-    @staticmethod
-    def move_stitcher_plot(folder_watcher: FolderWatcher,
-                           scratch_path: Path,
-                           results_path: Path) -> None:
-        """Move stitcher plot SVG files from per-sample scratch folders to results."""
-        plots_path = results_path / 'stitcher_plots'
-        disk_operations.mkdir_p(plots_path, exist_ok=True)
-
-        sample_names = {trim_name(sample_name) for sample_name in folder_watcher.all_samples}
-        for sample_name in sample_names:
-            source_path = scratch_path / sample_name / 'stitcher_plot.svg'
-            target_path = plots_path / f'{sample_name}_stitcher_plot.svg'
-            if source_path.exists():
-                disk_operations.rename(source_path, target_path)
-
-        disk_operations.remove_empty_directory(plots_path)
-
     def poll_collation_run(self,
                            folder_watcher: FolderWatcher,
                            pipeline_group: PipelineType,
@@ -845,7 +791,7 @@ class KiveWatcher:
             return None
         run_status: Run = self.kive_retry(lambda: self.session.endpoints.containerruns.get(run['id']))
         state = run_status['state']
-        if state in ('N', 'L', 'R'):
+        if state in ('N', 'L', 'R', 'S'):
             return None
         if state in ('X', 'F'):
             results_path = self.get_results_path(folder_watcher)
@@ -855,6 +801,8 @@ class KiveWatcher:
                 f'Kive collation failed for {pipeline_group.name} (state: {state}).\n')
             return results_path, False
 
+        if state != 'C':
+            raise RuntimeError(f'Unexpected collation run state: {state!r}')
         run_datasets: Sequence[RunDataset] = self.kive_retry(
             lambda: self.session.endpoints.containerruns.get(f"{run['id']}/dataset_list/"))
         matches = [
@@ -862,19 +810,44 @@ class KiveWatcher:
             for run_dataset in run_datasets
             if run_dataset['argument_name'] == COLLATION_OUTPUT_NAME and run_dataset['argument_type'] == 'O'
         ]
-        if not matches:
-            raise RuntimeError('Collation run completed without collated output dataset.')
+        if len(matches) != 1:
+            raise RuntimeError('Collation run must have exactly one collated output dataset.')
 
         results_path = self.get_results_path(folder_watcher)
         target_path = get_collated_path(results_path, pipeline_group)
         disk_operations.mkdir_p(target_path, exist_ok=True)
-        collated_tar_path = target_path / 'collated_results.tar'
-
         dataset_url = matches[0]['dataset']
-        self.kive_retry(lambda: self.download_file(dataset_url + 'download/', collated_tar_path))
-        with tarfile.open(collated_tar_path) as tar_file:
-            tar_file.extractall(target_path, filter='data')
-        disk_operations.unlink(collated_tar_path, missing_ok=True)
+        if matches[0].get('dataset_purged'):
+            raise RuntimeError('Collation output dataset was purged.')
+        allowed_directories = {name[:-4] for name in DOWNLOADED_RESULTS if name.endswith('_tar')}
+        allowed_directories.update(('alignment', 'genome_coverage', 'stitcher_plots'))
+        allowed_files = {get_output_filename(name) for name in DOWNLOADED_RESULTS
+                         if not name.endswith('_tar')}
+        # Validate and extract into an isolated staging directory. A bad archive
+        # must not publish a completion marker or overwrite another pipeline.
+        with tempfile.TemporaryDirectory(prefix='.collation-', dir=target_path) as work:
+            stage = Path(work)
+            collated_tar_path = stage / 'collated_results.tar'
+            extracted = stage / 'extracted'
+            extracted.mkdir()
+            self.kive_retry(lambda: self.download_file(dataset_url + 'download/', collated_tar_path))
+            with tarfile.open(collated_tar_path) as tar_file:
+                seen = set()
+                for member in tar_file.getmembers():
+                    path = Path(member.name)
+                    if (not path.parts or path.is_absolute() or '..' in path.parts
+                            or path in seen or not (member.isfile() or member.isdir())
+                            or (path.parts[0] not in allowed_directories
+                                and (len(path.parts) != 1 or path.name not in allowed_files
+                                     or not member.isfile()))):
+                        raise ValueError(f'Unexpected collation archive member {member.name!r}.')
+                    seen.add(path)
+                tar_file.extractall(extracted, filter='data')
+            for file_path in sorted(extracted.rglob('*')):
+                if file_path.is_file():
+                    destination = target_path / file_path.relative_to(extracted)
+                    disk_operations.mkdir_p(destination.parent, exist_ok=True)
+                    disk_operations.rename(file_path, destination)
         disk_operations.touch(target_path / 'doneprocessing')
         return results_path, True
 
@@ -886,7 +859,7 @@ class KiveWatcher:
 
         return self.find_or_launch_run(
             self.config.micall_filter_quality_pipeline_id,
-            dict(quality_csv=folder_watcher.quality_dataset),
+            {'quality_csv': folder_watcher.quality_dataset},
             'MiCall filter quality on ' + folder_watcher.run_name,
             folder_watcher.batch)
 
@@ -922,12 +895,12 @@ class KiveWatcher:
             if self.config.mixed_hcv_pipeline_id is None:
                 return None
             if pipeline_type == PipelineType.MIXED_HCV_MAIN:
-                input_datasets = dict(fastq1=sample_watcher.fastq_datasets[0],
-                                      fastq2=sample_watcher.fastq_datasets[1])
+                input_datasets = {'fastq1': sample_watcher.fastq_datasets[0],
+                                      'fastq2': sample_watcher.fastq_datasets[1]}
                 sample_name = sample_watcher.sample_group.names[0]
             else:
-                input_datasets = dict(fastq1=sample_watcher.fastq_datasets[2],
-                                      fastq2=sample_watcher.fastq_datasets[3])
+                input_datasets = {'fastq1': sample_watcher.fastq_datasets[2],
+                                      'fastq2': sample_watcher.fastq_datasets[3]}
                 sample_name = sample_watcher.sample_group.names[1]
             return self.find_or_launch_run(
                 self.config.mixed_hcv_pipeline_id,
@@ -975,9 +948,9 @@ class KiveWatcher:
             folder_watcher.bad_cycles_dataset = self.kive_retry(
                 lambda: self.session.get(bad_cycles_run_dataset['dataset']).json())
 
-        inputs = dict(fastq1=fastq1,
-                      fastq2=fastq2,
-                      bad_cycles_csv=folder_watcher.bad_cycles_dataset)
+        inputs = {'fastq1': fastq1,
+                      'fastq2': fastq2,
+                      'bad_cycles_csv': folder_watcher.bad_cycles_dataset}
         if sample_info is not None:
             inputs['sample_info_csv'] = sample_info
         return self.find_or_launch_run(
@@ -1014,10 +987,10 @@ class KiveWatcher:
         info_file = StringIO()
         writer = DictWriter(info_file, ['sample', 'project', 'run_name', 'micall_version'])
         writer.writeheader()
-        writer.writerow(dict(sample=sample_name,
-                             project=project_code,
-                             run_name=folder_watcher.run_name,
-                             micall_version=micall_version))
+        writer.writerow({'sample': sample_name,
+                             'project': project_code,
+                             'run_name': folder_watcher.run_name,
+                             'micall_version': micall_version})
         bytes_file = BytesIO(info_file.getvalue().encode('utf8'))
         info_dataset = self.find_or_upload_dataset(
             bytes_file,
@@ -1117,7 +1090,7 @@ class KiveWatcher:
             input_types[1] = input_types[0]
         selected_urls = [input_dataset_urls[input_type]
                          for input_type in input_types]
-        input_datasets = [self.kive_retry(lambda: self.session.get(url).json())
+        input_datasets = [self.kive_retry(lambda: self.session.get(url).json())  # noqa: B023
                           for url in selected_urls]
         inputs_dict = dict(zip(('main_amino_csv', 'midi_amino_csv', 'main_nuc_csv'),
                                input_datasets))
@@ -1143,7 +1116,7 @@ class KiveWatcher:
                                                 'unstitched_conseq_csv',
                                                 'unstitched_contigs_csv')}
         input_datasets = {
-            argument_name: self.kive_retry(lambda: self.session.get(url).json())
+            argument_name: self.kive_retry(lambda: self.session.get(url).json())  # noqa: B023
             for argument_name, url in input_dataset_urls.items()}
 
         # Update sample_info to append the denovo pipeline version
@@ -1166,7 +1139,7 @@ class KiveWatcher:
 
     def find_or_launch_run(self,
                            pipeline_id: int,
-                           inputs: Mapping[str, RunDataset | Sequence[RunDataset]],
+                           inputs: Mapping[str, RunDataset | Sequence[DatasetReference]],
                            run_name: str,
                            run_batch: Optional[Batch]) -> Optional[Run]:
         """ Look for a matching container run, or start a new one.
@@ -1176,51 +1149,60 @@ class KiveWatcher:
         app_url = self.get_kive_app(pipeline_id)
         app_args = self.get_kive_arguments(pipeline_id)
         run_name = trim_run_name(run_name)
+        try:
+            run_dataset_specs: list[RunCreationDataset] = []
+            for name, app_arg in app_args.items():
+                input_value = inputs[name]
+                if isinstance(input_value, dict):
+                    run_dataset_specs.append(
+                        {'argument': app_arg, 'dataset': input_value['url']})
+                else:
+                    run_dataset_specs.extend(
+                        {'argument': app_arg, 'dataset': dataset['url'], 'multi_position': position}
+                        for position, dataset in enumerate(input_value, start=1))
+        except KeyError as e:
+            raise ValueError(f"Pipeline input error: {e!r}."
+                             f" The specified app with id {pipeline_id} appears to expect a different set of inputs."
+                             f" Does the run name {run_name!r} make sense for it?") from e
+
         filters = ['name', run_name, 'app_id', pipeline_id, 'states', 'NLRSC']
-        for arg in inputs.values():
-            if isinstance(arg, dict):
-                filters.append('input_id')
-                filters.append(arg['id'])
-            else:
-                for item in arg:
-                    filters.append('input_id')
-                    filters.append(item['id'])
-
+        has_multiple = any(not isinstance(value, dict) for value in inputs.values())
+        if not has_multiple:
+            for arg in inputs.values():
+                if isinstance(arg, dict):
+                    filters.extend(('input_id', arg['id']))
+        # Thousands of collation inputs must not become a giant GET URL.
+        # Search by name/app/state, then compare exact binding identities.
         old_runs = self.session.endpoints.containerruns.filter(*filters)
-        untyped_run = self.find_name_and_permissions_match(old_runs, run_name, 'container run')
-        run: Optional[Run] = untyped_run  # type: ignore
-
-        if run:
-            if run['state'] == 'C':
-                run_id = run['id']
-                run_datasets: Sequence[RunCreationDataset] = self.session.endpoints.containerruns.get(
-                    f'{run_id}/dataset_list/')
-                if any(run_dataset.get('dataset_purged')
-                       for run_dataset in run_datasets):
-                    run = None
+        run: Optional[Run] = None
+        for candidate in old_runs:
+            if self.find_name_and_permissions_match([candidate], run_name, 'container run') is None:
+                continue
+            if has_multiple or candidate['state'] == 'C':
+                run_datasets = self.session.endpoints.containerruns.get(
+                    f"{candidate['id']}/dataset_list/")
+                if any(binding.get('dataset_purged') for binding in run_datasets):
+                    continue
+                if has_multiple:
+                    # input_id filtering alone cannot establish order or multiplicity.
+                    def identity(binding):
+                        return (binding['argument'], binding['dataset'],
+                                binding.get('multi_position'))
+                    actual = sorted((identity(binding) for binding in run_datasets
+                                     if binding['argument_type'] == 'I'), key=repr)
+                    expected = sorted(map(identity, run_dataset_specs), key=repr)
+                    if actual != expected:
+                        continue
+            run = candidate
+            break
         if run is None:
-            try:
-                run_dataset_specs: list[dict[str, str]] = []
-                for name, app_arg in app_args.items():
-                    input_value = inputs[name]
-                    if isinstance(input_value, dict):
-                        run_dataset_specs.append(
-                            dict(argument=app_arg, dataset=input_value['url']))
-                    else:
-                        run_dataset_specs.extend(
-                            dict(argument=app_arg, dataset=dataset['url'])
-                            for dataset in input_value)
-            except KeyError as e:
-                raise ValueError(f"Pipeline input error: {repr(e)}."
-                                 f" The specified app with id {pipeline_id} appears to expect a different set of inputs."
-                                 f" Does the run name {repr(run_name)} make sense for it?")
             if run_batch is None:
                 raise ValueError("Run batch is required.")
-            run_params = dict(name=run_name,
-                              batch=run_batch['url'],
-                              groups_allowed=ALLOWED_GROUPS,
-                              app=app_url,
-                              datasets=run_dataset_specs)
+            run_params = {'name': run_name,
+                              'batch': run_batch['url'],
+                              'groups_allowed': ALLOWED_GROUPS,
+                              'app': app_url,
+                              'datasets': run_dataset_specs}
             try:
                 run = self.session.endpoints.containerruns.post(json=run_params)
             except Exception as ex:
@@ -1316,7 +1298,7 @@ class KiveWatcher:
                     start_time = datetime.now()
                 wait_for_retry(attempt_count, start_time)
             except Exception:
-                logger.error("Finding error metrics in %s",
+                logger.error("Finding error metrics in %s",  # noqa: G201
                          folder_watcher.run_folder,
                          exc_info=True)
                 disk_operations.write_text(folder_watcher.run_folder / "errorprocessing",

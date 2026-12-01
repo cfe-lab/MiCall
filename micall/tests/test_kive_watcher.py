@@ -56,11 +56,11 @@ def mock_containerapps_get(path):
     """ Mock for containerapps.get that handles both app details and argument lists. """
     if 'argument_list' in str(path):
         # Return argument list
-        return [dict(name='quality_csv', url='/args/967485', type='I', app='/apps/19374')]
+        return [{'name': 'quality_csv', 'url': '/args/967485', 'type': 'I', 'app': '/apps/19374'}]
     else:
         # Return app details with container name
-        return dict(id=int(str(path).strip('/')),
-                   container_name='micall:v7.18.1')
+        return {'id': int(str(path).strip('/')),
+                   'container_name': 'micall:v7.18.1'}
 
 
 @pytest.fixture(name='mock_open_kive')
@@ -75,27 +75,27 @@ def create_mock_open_kive():
         mock_pipeline.inputs = [mock_input]
 
         # By default, all runs are still running.
-        mock_session.get_run.return_value.raw = dict(end_time=None,
-                                                     stopped_by=None)
+        mock_session.get_run.return_value.raw = {'end_time': None,
+                                                     'stopped_by': None}
 
         yield mock_open_kive
 
 
 def mock_containerruns_get(path):
     if 'dataset_list' in str(path):
-        return [dict(dataset='/datasets/111/',
-                     argument_type='I',
-                     argument_name='bad_cycles_csv'),
-                dict(dataset='/datasets/112/',
-                     argument_type='O',
-                     argument_name='amino_csv')]
-    return dict(state='C')
+        return [{'dataset': '/datasets/111/',
+                     'argument_type': 'I',
+                     'argument_name': 'bad_cycles_csv'},
+                {'dataset': '/datasets/112/',
+                     'argument_type': 'O',
+                     'argument_name': 'amino_csv'}]
+    return {'state': 'C'}
 
 
 def mock_session_get(url):
     if '/datasets/' in url:
         response = Mock()
-        response.json.return_value = dict(id=123, url='/datasets/123/')
+        response.json.return_value = {'id': 123, 'url': '/datasets/123/'}
         return response
     raise RuntimeError('Unexpected url in session.get().')
 
@@ -124,24 +124,24 @@ def create_kive_watcher_with_filter_run(config, base_calls, is_complete=False):
         config.micall_main_pipeline_id: '/containerapps/103',
         config.micall_resistance_pipeline_id: '/containerapps/104'}
     kive_watcher.app_args = {
-        config.micall_filter_quality_pipeline_id: dict(
-            quality_csv='/containerargs/105'),
-        config.micall_main_pipeline_id: dict(
-            fastq1='/containerargs/106',
-            fastq2='/containerargs/107',
-            bad_cycles_csv='/containerargs/108'),
-        config.micall_resistance_pipeline_id: dict(
-            main_amino_csv='/containerargs/109',
-            midi_amino_csv='/containerargs/110',
-            main_nuc_csv='/containerargs/111')}
+        config.micall_filter_quality_pipeline_id: {
+            'quality_csv': '/containerargs/105'},
+        config.micall_main_pipeline_id: {
+            'fastq1': '/containerargs/106',
+            'fastq2': '/containerargs/107',
+            'bad_cycles_csv': '/containerargs/108'},
+        config.micall_resistance_pipeline_id: {
+            'main_amino_csv': '/containerargs/109',
+            'midi_amino_csv': '/containerargs/110',
+            'main_nuc_csv': '/containerargs/111'}}
 
     folder_watcher = kive_watcher.add_folder(base_calls)
-    folder_watcher.batch = dict(url='/batches/101')
-    folder_watcher.add_run(dict(id=110),
+    folder_watcher.batch = {'url': '/batches/101'}
+    folder_watcher.add_run({'id': 110},
                            PipelineType.FILTER_QUALITY,
                            is_complete=is_complete)
     if is_complete:
-        folder_watcher.bad_cycles_dataset = dict(url='/datasets/110', id=110)
+        folder_watcher.bad_cycles_dataset = {'url': '/datasets/110', 'id': 110}
     kive_watcher.check_session()
     mock_session = kive_watcher.session
     mock_session.endpoints.containerruns.get.side_effect = mock_containerruns_get
@@ -164,7 +164,7 @@ def create_kive_watcher_with_main_run(config,
         base_calls=base_calls,
         sample_group=sample_group)
     folder_watcher.add_run(
-        dict(id=107),
+        {'id': 107},
         PipelineType.MAIN,
         sample_watcher,
         is_complete=is_complete)
@@ -729,13 +729,13 @@ def test_get_kive_pipeline(mock_open_kive, pipelines_config):
     assert app_id == pipelines_config.micall_main_pipeline_id
     mock_session = mock_open_kive.return_value
     mock_session.endpoints.containerapps.get.side_effect = lambda path: [
-        dict(name="fastq1", url="/args/101", type="I", app="/apps/99"),
-        dict(name="fastq2", url="/args/102", type="I"),
-        dict(name="bad_cycles_csv", url="/args/103", type="I"),
-        dict(name="g2p_csv", url="/args/104", type="O")]
-    expected_args = dict(fastq1="/args/101",
-                         fastq2="/args/102",
-                         bad_cycles_csv="/args/103")
+        {'name': "fastq1", 'url': "/args/101", 'type': "I", 'app': "/apps/99"},
+        {'name': "fastq2", 'url': "/args/102", 'type': "I"},
+        {'name': "bad_cycles_csv", 'url': "/args/103", 'type': "I"},
+        {'name': "g2p_csv", 'url': "/args/104", 'type': "O"}]
+    expected_args = {'fastq1': "/args/101",
+                         'fastq2': "/args/102",
+                         'bad_cycles_csv': "/args/103"}
     expected_url = "/apps/99"
     kive_watcher = KiveWatcher(pipelines_config)
 
@@ -762,10 +762,10 @@ def test_get_kive_container_name(mock_open_kive, pipelines_config):
     app_id = 43
     expected_container_name = 'micall:v7.18.1'
     mock_session = mock_open_kive.return_value
-    mock_session.endpoints.containerapps.get.side_effect = lambda path: dict(
-        container_name=expected_container_name,
-        id=app_id
-    )
+    mock_session.endpoints.containerapps.get.side_effect = lambda path: {
+        'container_name': expected_container_name,
+        'id': app_id
+    }
     kive_watcher = KiveWatcher(pipelines_config)
 
     container_name = kive_watcher.get_kive_container_name(app_id)
@@ -777,10 +777,10 @@ def test_get_kive_container_name(mock_open_kive, pipelines_config):
 def test_get_container_version(mock_open_kive, pipelines_config):
     app_id = 43
     mock_session = mock_open_kive.return_value
-    mock_session.endpoints.containerapps.get.side_effect = lambda path: dict(
-        container_name='micall:v7.18.1',
-        id=app_id
-    )
+    mock_session.endpoints.containerapps.get.side_effect = lambda path: {
+        'container_name': 'micall:v7.18.1',
+        'id': app_id
+    }
     kive_watcher = KiveWatcher(pipelines_config)
 
     version = kive_watcher.get_container_version(app_id)
@@ -793,10 +793,10 @@ def test_get_container_version_no_separator(mock_open_kive, pipelines_config):
     app_id = 43
     container_name_without_version = 'micall'
     mock_session = mock_open_kive.return_value
-    mock_session.endpoints.containerapps.get.side_effect = lambda path: dict(
-        container_name=container_name_without_version,
-        id=app_id
-    )
+    mock_session.endpoints.containerapps.get.side_effect = lambda path: {
+        'container_name': container_name_without_version,
+        'id': app_id
+    }
     kive_watcher = KiveWatcher(pipelines_config)
 
     version = kive_watcher.get_container_version(app_id)
@@ -810,10 +810,10 @@ def test_get_container_version_multiple_colons(mock_open_kive, pipelines_config)
     app_id = 43
     mock_session = mock_open_kive.return_value
     # Test with a Docker registry-style name with multiple colons
-    mock_session.endpoints.containerapps.get.side_effect = lambda path: dict(
-        container_name='registry.example.com:5000/micall:v7.18.1',
-        id=app_id
-    )
+    mock_session.endpoints.containerapps.get.side_effect = lambda path: {
+        'container_name': 'registry.example.com:5000/micall:v7.18.1',
+        'id': app_id
+    }
     kive_watcher = KiveWatcher(pipelines_config)
 
     version = kive_watcher.get_container_version(app_id)
@@ -831,13 +831,13 @@ def test_add_first_sample(raw_data_with_two_samples, mock_open_kive, default_con
     result_path.mkdir(parents=True)
     old_stuff_csv = result_path / 'old_stuff.csv'
     old_stuff_csv.write_text('out of date')
-    dataset1 = dict(name='quality_csv')
-    dataset2 = dict(name='fastq1')
-    dataset3 = dict(name='fastq2')
+    dataset1 = {'name': 'quality_csv'}
+    dataset2 = {'name': 'fastq1'}
+    dataset3 = {'name': 'fastq2'}
     mock_session.endpoints.datasets.post.side_effect = [dataset1, dataset2, dataset3]
     kive_watcher = KiveWatcher(default_config)
-    kive_watcher.apps = {default_config.micall_filter_quality_pipeline_id: dict(
-        quality_csv="/args/101")}
+    kive_watcher.apps = {default_config.micall_filter_quality_pipeline_id: {
+        'quality_csv': "/args/101"}}
 
     kive_watcher.add_sample_group(
         base_calls=base_calls,
@@ -850,10 +850,10 @@ def test_add_first_sample(raw_data_with_two_samples, mock_open_kive, default_con
     mock_session.login.assert_called_once_with(default_config.kive_user,
                                                default_config.kive_password)
     mock_session.endpoints.batches.post.assert_called_once_with(
-        json=dict(name='140101_M01234 v0-dev',
-                  description='MiCall batch for folder 140101_M01234, '
+        json={'name': '140101_M01234 v0-dev',
+                  'description': 'MiCall batch for folder 140101_M01234, '
                               'pipeline version 0-dev.',
-                  groups_allowed=['Everyone']))
+                  'groups_allowed': ['Everyone']})
     assert [call('name', '140101_M01234_quality.csv',
                  # MD5 of header with no records.
                  'md5', '6861a4a0bfd71b62c0048ff9a4910223',
@@ -864,21 +864,21 @@ def test_add_first_sample(raw_data_with_two_samples, mock_open_kive, default_con
             call('name', '2110A-V3LOOP_S13_L001_R2_001.fastq.gz',
                  'md5', ANY,
                  'uploaded', True)] == mock_session.endpoints.datasets.filter.call_args_list
-    assert [call(data=dict(name='140101_M01234_quality.csv',
-                           description='Error rates for 140101_M01234 run.',
-                           users_allowed=[],
-                           groups_allowed=['Everyone']),
-                 files=dict(dataset_file=ANY)),
-            call(data=dict(name='2110A-V3LOOP_S13_L001_R1_001.fastq.gz',
-                           description='forward read from MiSeq run 140101_M01234',
-                           users_allowed=[],
-                           groups_allowed=['Everyone']),
-                 files=dict(dataset_file=ANY)),
-            call(data=dict(name='2110A-V3LOOP_S13_L001_R2_001.fastq.gz',
-                           description='reverse read from MiSeq run 140101_M01234',
-                           users_allowed=[],
-                           groups_allowed=['Everyone']),
-                 files=dict(dataset_file=ANY)),
+    assert [call(data={'name': '140101_M01234_quality.csv',
+                           'description': 'Error rates for 140101_M01234 run.',
+                           'users_allowed': [],
+                           'groups_allowed': ['Everyone']},
+                 files={'dataset_file': ANY}),
+            call(data={'name': '2110A-V3LOOP_S13_L001_R1_001.fastq.gz',
+                           'description': 'forward read from MiSeq run 140101_M01234',
+                           'users_allowed': [],
+                           'groups_allowed': ['Everyone']},
+                 files={'dataset_file': ANY}),
+            call(data={'name': '2110A-V3LOOP_S13_L001_R2_001.fastq.gz',
+                           'description': 'reverse read from MiSeq run 140101_M01234',
+                           'users_allowed': [],
+                           'groups_allowed': ['Everyone']},
+                 files={'dataset_file': ANY}),
             ] == mock_session.endpoints.datasets.post.call_args_list
     assert 1 == len(kive_watcher.folder_watchers)
     folder_watcher = kive_watcher.folder_watchers[base_calls]
@@ -905,13 +905,13 @@ def test_add_first_sample_with_compression(raw_data_with_two_samples, mock_open_
     default_config.pipeline_version = '3.0'
     expected_version1_zip = results_path / 'version_1.0.zip'
     expected_file_names = ['version_1.0/bar.txt', 'version_1.0/foo.txt']
-    dataset1 = dict(name='quality_csv')
-    dataset2 = dict(name='fastq1')
-    dataset3 = dict(name='fastq2')
+    dataset1 = {'name': 'quality_csv'}
+    dataset2 = {'name': 'fastq1'}
+    dataset3 = {'name': 'fastq2'}
     mock_session.endpoints.datasets.post.side_effect = [dataset1, dataset2, dataset3]
     kive_watcher = KiveWatcher(default_config)
-    kive_watcher.apps = {default_config.micall_filter_quality_pipeline_id: dict(
-        quality_csv="/args/101")}
+    kive_watcher.apps = {default_config.micall_filter_quality_pipeline_id: {
+        'quality_csv': "/args/101"}}
 
     kive_watcher.add_sample_group(
         base_calls=base_calls,
@@ -1045,10 +1045,10 @@ def test_add_external_dataset(raw_data_with_two_samples, mock_open_kive, default
     default_config.raw_data = raw_data_with_two_samples
     mock_session = mock_open_kive.return_value
     mock_session.endpoints.externalfiledirectories.get.return_value = [
-        dict(name='raw_data', path=str(raw_data_with_two_samples))]
-    dataset1 = dict(name='quality_csv')
-    dataset2 = dict(name='fastq1')
-    dataset3 = dict(name='fastq2')
+        {'name': 'raw_data', 'path': str(raw_data_with_two_samples)}]
+    dataset1 = {'name': 'quality_csv'}
+    dataset2 = {'name': 'fastq1'}
+    dataset3 = {'name': 'fastq2'}
     mock_session.endpoints.datasets.post.side_effect = [dataset1, dataset2, dataset3]
     mock_pipeline = mock_session.get_pipeline.return_value
     mock_input = Mock(dataset_name='quality_csv')
@@ -1073,27 +1073,27 @@ def test_add_external_dataset(raw_data_with_two_samples, mock_open_kive, default
             call('name', '2110A-V3LOOP_S13_L001_R2_001.fastq.gz',
                  'md5', ANY,
                  'uploaded', True)] == mock_session.endpoints.datasets.filter.call_args_list
-    assert [call(data=dict(name='140101_M01234_quality.csv',
-                           description='Error rates for 140101_M01234 run.',
-                           users_allowed=[],
-                           groups_allowed=['Everyone']),
-                 files=dict(dataset_file=ANY)),
-            call(json=dict(name='2110A-V3LOOP_S13_L001_R1_001.fastq.gz',
-                           description='forward read from MiSeq run 140101_M01234',
-                           externalfiledirectory='raw_data',
-                           external_path='MiSeq/runs/140101_M01234/Data/'
+    assert [call(data={'name': '140101_M01234_quality.csv',
+                           'description': 'Error rates for 140101_M01234 run.',
+                           'users_allowed': [],
+                           'groups_allowed': ['Everyone']},
+                 files={'dataset_file': ANY}),
+            call(json={'name': '2110A-V3LOOP_S13_L001_R1_001.fastq.gz',
+                           'description': 'forward read from MiSeq run 140101_M01234',
+                           'externalfiledirectory': 'raw_data',
+                           'external_path': 'MiSeq/runs/140101_M01234/Data/'
                                          'Intensities/BaseCalls/'
                                          '2110A-V3LOOP_S13_L001_R1_001.fastq.gz',
-                           users_allowed=[],
-                           groups_allowed=['Everyone'])),
-            call(json=dict(name='2110A-V3LOOP_S13_L001_R2_001.fastq.gz',
-                           description='reverse read from MiSeq run 140101_M01234',
-                           externalfiledirectory='raw_data',
-                           external_path='MiSeq/runs/140101_M01234/Data/'
+                           'users_allowed': [],
+                           'groups_allowed': ['Everyone']}),
+            call(json={'name': '2110A-V3LOOP_S13_L001_R2_001.fastq.gz',
+                           'description': 'reverse read from MiSeq run 140101_M01234',
+                           'externalfiledirectory': 'raw_data',
+                           'external_path': 'MiSeq/runs/140101_M01234/Data/'
                                          'Intensities/BaseCalls/'
                                          '2110A-V3LOOP_S13_L001_R2_001.fastq.gz',
-                           users_allowed=[],
-                           groups_allowed=['Everyone']))
+                           'users_allowed': [],
+                           'groups_allowed': ['Everyone']})
             ] == mock_session.endpoints.datasets.post.call_args_list
 
 
@@ -1101,16 +1101,16 @@ def test_poll_first_sample(raw_data_with_two_samples, mock_open_kive, default_co
     base_calls = (raw_data_with_two_samples /
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     mock_session = mock_open_kive.return_value
-    mock_session.endpoints.batches.post.return_value = dict(url='/batches/101')
-    mock_session.endpoints.datasets.post.return_value = dict(url='/datasets/104',
-                                                             id=104)
+    mock_session.endpoints.batches.post.return_value = {'url': '/batches/101'}
+    mock_session.endpoints.datasets.post.return_value = {'url': '/datasets/104',
+                                                             'id': 104}
 
     kive_watcher = KiveWatcher(default_config)
     kive_watcher.app_urls = {
         default_config.micall_filter_quality_pipeline_id: '/containerapps/102'}
     kive_watcher.app_args = {
-        default_config.micall_filter_quality_pipeline_id: dict(
-            quality_csv='/containerargs/103')}
+        default_config.micall_filter_quality_pipeline_id: {
+            'quality_csv': '/containerargs/103'}}
 
     kive_watcher.add_sample_group(
         base_calls=base_calls,
@@ -1120,13 +1120,13 @@ def test_poll_first_sample(raw_data_with_two_samples, mock_open_kive, default_co
                                  ('V3LOOP', None)))
     kive_watcher.poll_runs()
 
-    mock_session.endpoints.containerruns.post.assert_called_once_with(json=dict(
-        name='MiCall filter quality on 140101_M01234',
-        batch='/batches/101',
-        app='/containerapps/102',
-        groups_allowed=['Everyone'],
-        datasets=[dict(argument='/containerargs/103',
-                       dataset='/datasets/104')]))
+    mock_session.endpoints.containerruns.post.assert_called_once_with(json={
+        'name': 'MiCall filter quality on 140101_M01234',
+        'batch': '/batches/101',
+        'app': '/containerapps/102',
+        'groups_allowed': ['Everyone'],
+        'datasets': [{'argument': '/containerargs/103',
+                       'dataset': '/datasets/104'}]})
 
 
 def test_poll_second_folder(raw_data_with_two_runs, mock_open_kive, default_config):
@@ -1137,16 +1137,16 @@ def test_poll_second_folder(raw_data_with_two_runs, mock_open_kive, default_conf
     base_calls2 = (raw_data_with_two_runs /
                    "MiSeq/runs/140201_M01234/Data/Intensities/BaseCalls")
     mock_session = mock_open_kive.return_value
-    mock_session.endpoints.batches.post.return_value = dict(url='/batches/101')
-    mock_session.endpoints.datasets.post.return_value = dict(url='/datasets/104',
-                                                             id=104)
+    mock_session.endpoints.batches.post.return_value = {'url': '/batches/101'}
+    mock_session.endpoints.datasets.post.return_value = {'url': '/datasets/104',
+                                                             'id': 104}
 
     kive_watcher = KiveWatcher(default_config)
     kive_watcher.app_urls = {
         default_config.micall_filter_quality_pipeline_id: '/containerapps/102'}
     kive_watcher.app_args = {
-        default_config.micall_filter_quality_pipeline_id: dict(
-            quality_csv='/containerargs/103')}
+        default_config.micall_filter_quality_pipeline_id: {
+            'quality_csv': '/containerargs/103'}}
 
     kive_watcher.add_sample_group(
         base_calls=base_calls2,
@@ -1178,16 +1178,16 @@ def test_poll_all_folders(raw_data_with_two_runs, mock_open_kive, default_config
     base_calls2 = (raw_data_with_two_runs /
                    "MiSeq/runs/140201_M01234/Data/Intensities/BaseCalls")
     mock_session = mock_open_kive.return_value
-    mock_session.endpoints.batches.post.return_value = dict(url='/batches/101')
-    mock_session.endpoints.datasets.post.return_value = dict(url='/datasets/104',
-                                                             id=104)
+    mock_session.endpoints.batches.post.return_value = {'url': '/batches/101'}
+    mock_session.endpoints.datasets.post.return_value = {'url': '/datasets/104',
+                                                             'id': 104}
 
     kive_watcher = KiveWatcher(default_config)
     kive_watcher.app_urls = {
         default_config.micall_filter_quality_pipeline_id: '/containerapps/102'}
     kive_watcher.app_args = {
-        default_config.micall_filter_quality_pipeline_id: dict(
-            quality_csv='/containerargs/103')}
+        default_config.micall_filter_quality_pipeline_id: {
+            'quality_csv': '/containerargs/103'}}
 
     kive_watcher.add_sample_group(
         base_calls=base_calls2,
@@ -1237,27 +1237,27 @@ def test_poll_first_sample_already_started(raw_data_with_two_samples,
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     mock_session = mock_open_kive.return_value
     mock_session.endpoints.batches.filter.return_value = [
-        dict(url='/batches/101',
-             name='140101_M01234 v0-dev',
-             groups_allowed=['Everyone'])]
+        {'url': '/batches/101',
+             'name': '140101_M01234 v0-dev',
+             'groups_allowed': ['Everyone']}]
     mock_session.endpoints.datasets.filter.return_value = [
-        dict(url='/datasets/104',
-             id=104,
-             name='140101_M01234_quality.csv',
-             groups_allowed=['Everyone'])]
+        {'url': '/datasets/104',
+             'id': 104,
+             'name': '140101_M01234_quality.csv',
+             'groups_allowed': ['Everyone']}]
     mock_session.endpoints.containerruns.filter.return_value = [
-        dict(url='/containerruns/105',
-             id=105,
-             state='R',
-             name='MiCall filter quality on 140101_M01234',
-             groups_allowed=['Everyone'])]
+        {'url': '/containerruns/105',
+             'id': 105,
+             'state': 'R',
+             'name': 'MiCall filter quality on 140101_M01234',
+             'groups_allowed': ['Everyone']}]
 
     kive_watcher = KiveWatcher(default_config)
     kive_watcher.app_urls = {
         default_config.micall_filter_quality_pipeline_id: '/containerapps/102'}
     kive_watcher.app_args = {
-        default_config.micall_filter_quality_pipeline_id: dict(
-            quality_csv='/containerargs/103')}
+        default_config.micall_filter_quality_pipeline_id: {
+            'quality_csv': '/containerargs/103'}}
     kive_watcher = KiveWatcher(default_config)
 
     kive_watcher.add_sample_group(
@@ -1291,18 +1291,18 @@ def test_poll_first_sample_completed_and_purged(raw_data_with_two_samples,
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     mock_session = mock_open_kive.return_value
     mock_session.endpoints.datasets.filter.return_value = [
-        dict(url='/datasets/104',
-             id=104,
-             name='140101_M01234_quality.csv',
-             groups_allowed=['Everyone'])]
+        {'url': '/datasets/104',
+             'id': 104,
+             'name': '140101_M01234_quality.csv',
+             'groups_allowed': ['Everyone']}]
     mock_session.endpoints.containerruns.filter.return_value = [
-        dict(url='/containerruns/105',
-             id=105,
-             state='C',
-             name='MiCall filter quality on 140101_M01234',
-             groups_allowed=['Everyone'])]
+        {'url': '/containerruns/105',
+             'id': 105,
+             'state': 'C',
+             'name': 'MiCall filter quality on 140101_M01234',
+             'groups_allowed': ['Everyone']}]
     mock_session.endpoints.containerruns.get.return_value = [
-        dict(dataset_purged=True)]
+        {'dataset_purged': True}]
     kive_watcher = KiveWatcher(default_config)
 
     kive_watcher.add_sample_group(
@@ -1336,10 +1336,10 @@ def test_second_sample(raw_data_with_two_samples, mock_open_kive, default_config
                                  ('PR', None)))
 
     mock_session.endpoints.batches.post.assert_called_once_with(
-        json=dict(name='140101_M01234 v0-dev',
-                  description='MiCall batch for folder 140101_M01234, '
+        json={'name': '140101_M01234 v0-dev',
+                  'description': 'MiCall batch for folder 140101_M01234, '
                               'pipeline version 0-dev.',
-                  groups_allowed=['Everyone']))
+                  'groups_allowed': ['Everyone']})
     expected_dataset_count = 5  # quality_csv + 2 pairs of FASTQ files
     assert expected_dataset_count == len(
         mock_session.endpoints.datasets.filter.call_args_list)
@@ -1400,7 +1400,7 @@ def test_create_batch_fails(raw_data_with_two_samples,
     mock_session = mock_open_kive.return_value
     mock_session.endpoints.batches.post.side_effect = [
         ConnectionError('server down'),
-        dict(url='/batches/101')]
+        {'url': '/batches/101'}]
     mock_wait.side_effect = [
         None,
         RuntimeError('Should only call wait_for_retry() once.')]
@@ -1416,26 +1416,26 @@ def test_create_batch_fails(raw_data_with_two_samples,
 
     assert sample_watcher is not None
     mock_wait.assert_called_once_with(1, ANY)
-    mock_session.endpoints.containerruns.post.assert_called_once_with(json=dict(
-        name=ANY,
-        app=ANY,
-        batch='/batches/101',
-        datasets=ANY,
-        groups_allowed=ANY))
+    mock_session.endpoints.containerruns.post.assert_called_once_with(json={
+        'name': ANY,
+        'app': ANY,
+        'batch': '/batches/101',
+        'datasets': ANY,
+        'groups_allowed': ANY})
 
 
 def test_sample_already_uploaded(raw_data_with_two_samples, mock_open_kive, default_config):
     base_calls = (raw_data_with_two_samples /
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     mock_session = mock_open_kive.return_value
-    dataset1 = dict(id='test1',
-                    url='url1',
-                    argument_name='quality_csv',
-                    argument_type='I',
-                    dataset='someurl',
-                    name='140101_M01234_quality.csv',
-                    dataset_purged=False,
-                    groups_allowed=ALLOWED_GROUPS)
+    dataset1 = {'id': 'test1',
+                    'url': 'url1',
+                    'argument_name': 'quality_csv',
+                    'argument_type': 'I',
+                    'dataset': 'someurl',
+                    'name': '140101_M01234_quality.csv',
+                    'dataset_purged': False,
+                    'groups_allowed': ALLOWED_GROUPS}
     dataset2 = Mock(id='test2', url='url1', argument_name='fastq1', argument_type='I', dataset='someurl', name='fastq1', dataset_purged=False)
     dataset3 = Mock(id='test3', url='url2', argument_name='fastq2', argument_type='I', dataset='someurl', name='fastq2', dataset_purged=False)
     mock_session.endpoints.datasets.filter.side_effect = [[dataset1], [], []]
@@ -1460,16 +1460,16 @@ def test_sample_already_uploaded(raw_data_with_two_samples, mock_open_kive, defa
                  'md5', ANY,
                  'uploaded', True)
             ] == mock_session.endpoints.datasets.filter.call_args_list
-    assert [call(data=dict(name='2110A-V3LOOP_S13_L001_R1_001.fastq.gz',
-                           description='forward read from MiSeq run 140101_M01234',
-                           users_allowed=[],
-                           groups_allowed=['Everyone']),
-                 files=dict(dataset_file=ANY)),
-            call(data=dict(name='2110A-V3LOOP_S13_L001_R2_001.fastq.gz',
-                           description='reverse read from MiSeq run 140101_M01234',
-                           users_allowed=[],
-                           groups_allowed=['Everyone']),
-                 files=dict(dataset_file=ANY))
+    assert [call(data={'name': '2110A-V3LOOP_S13_L001_R1_001.fastq.gz',
+                           'description': 'forward read from MiSeq run 140101_M01234',
+                           'users_allowed': [],
+                           'groups_allowed': ['Everyone']},
+                 files={'dataset_file': ANY}),
+            call(data={'name': '2110A-V3LOOP_S13_L001_R2_001.fastq.gz',
+                           'description': 'reverse read from MiSeq run 140101_M01234',
+                           'users_allowed': [],
+                           'groups_allowed': ['Everyone']},
+                 files={'dataset_file': ANY})
             ] == mock_session.endpoints.datasets.post.call_args_list
     assert 1 == len(kive_watcher.folder_watchers)
     folder_watcher = kive_watcher.folder_watchers[base_calls]
@@ -1482,8 +1482,8 @@ def test_launch_main_run(raw_data_with_two_samples, mock_open_kive, pipelines_co
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     mock_session = mock_open_kive.return_value
     mock_session.endpoints.datasets.post.side_effect = [
-        dict(url='/datasets/104', id=104),
-        dict(url='/datasets/105', id=105)]
+        {'url': '/datasets/104', 'id': 104},
+        {'url': '/datasets/105', 'id': 105}]
 
     pipelines_config.denovo_main_pipeline_id = 495
     kive_watcher = KiveWatcher(pipelines_config)
@@ -1491,17 +1491,17 @@ def test_launch_main_run(raw_data_with_two_samples, mock_open_kive, pipelines_co
         pipelines_config.micall_main_pipeline_id: '/containerapps/102',
         pipelines_config.denovo_main_pipeline_id: '/containerapps/103'}
     kive_watcher.app_args = {
-        pipelines_config.micall_main_pipeline_id: dict(
-            bad_cycles_csv='/containerargs/110',
-            fastq1='/containerargs/111',
-            fastq2='/containerargs/112'),
-        pipelines_config.denovo_main_pipeline_id: dict(
-            bad_cycles_csv='/containerargs/113',
-            fastq1='/containerargs/114',
-            fastq2='/containerargs/115')}
+        pipelines_config.micall_main_pipeline_id: {
+            'bad_cycles_csv': '/containerargs/110',
+            'fastq1': '/containerargs/111',
+            'fastq2': '/containerargs/112'},
+        pipelines_config.denovo_main_pipeline_id: {
+            'bad_cycles_csv': '/containerargs/113',
+            'fastq1': '/containerargs/114',
+            'fastq2': '/containerargs/115'}}
 
     folder_watcher = kive_watcher.add_folder(base_calls)
-    folder_watcher.batch = dict(url='/batches/101')
+    folder_watcher.batch = {'url': '/batches/101'}
     kive_watcher.add_sample_group(
         base_calls=base_calls,
         sample_group=SampleGroup('2110A',
@@ -1509,39 +1509,39 @@ def test_launch_main_run(raw_data_with_two_samples, mock_open_kive, pipelines_co
                                   None),
                                  ('V3LOOP', None)))
     folder_watcher.add_run(
-        dict(id=106),
+        {'id': 106},
         PipelineType.FILTER_QUALITY)
 
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=106, state='C'),  # refresh run status
-        [dict(argument_name='bad_cycles_csv',
-              dataset='/datasets/106',
-              dataset_purged=False)]]  # get dataset list
-    mock_session.get.return_value.json.return_value = dict(url='/datasets/106',
-                                                           id=106)
+        {'id': 106, 'state': 'C'},  # refresh run status
+        [{'argument_name': 'bad_cycles_csv',
+              'dataset': '/datasets/106',
+              'dataset_purged': False}]]  # get dataset list
+    mock_session.get.return_value.json.return_value = {'url': '/datasets/106',
+                                                           'id': 106}
 
     kive_watcher.poll_runs()
 
-    assert [call(json=dict(app='/containerapps/103',
-                           datasets=[dict(argument='/containerargs/113',
-                                          dataset='/datasets/106'),
-                                     dict(argument='/containerargs/114',
-                                          dataset='/datasets/104'),
-                                     dict(argument='/containerargs/115',
-                                          dataset='/datasets/105')],
-                           name='MiCall denovo main on 2110A-V3LOOP_S13',
-                           batch='/batches/101',
-                           groups_allowed=['Everyone'])),
-            call(json=dict(app='/containerapps/102',
-                           datasets=[dict(argument='/containerargs/110',
-                                          dataset='/datasets/106'),
-                                     dict(argument='/containerargs/111',
-                                          dataset='/datasets/104'),
-                                     dict(argument='/containerargs/112',
-                                          dataset='/datasets/105')],
-                           name='MiCall main on 2110A-V3LOOP_S13',
-                           batch='/batches/101',
-                           groups_allowed=['Everyone']))
+    assert [call(json={'app': '/containerapps/103',
+                           'datasets': [{'argument': '/containerargs/113',
+                                          'dataset': '/datasets/106'},
+                                     {'argument': '/containerargs/114',
+                                          'dataset': '/datasets/104'},
+                                     {'argument': '/containerargs/115',
+                                          'dataset': '/datasets/105'}],
+                           'name': 'MiCall denovo main on 2110A-V3LOOP_S13',
+                           'batch': '/batches/101',
+                           'groups_allowed': ['Everyone']}),
+            call(json={'app': '/containerapps/102',
+                           'datasets': [{'argument': '/containerargs/110',
+                                          'dataset': '/datasets/106'},
+                                     {'argument': '/containerargs/111',
+                                          'dataset': '/datasets/104'},
+                                     {'argument': '/containerargs/112',
+                                          'dataset': '/datasets/105'}],
+                           'name': 'MiCall main on 2110A-V3LOOP_S13',
+                           'batch': '/batches/101',
+                           'groups_allowed': ['Everyone']})
             ] == mock_session.endpoints.containerruns.post.call_args_list
 
 
@@ -1552,9 +1552,9 @@ def test_launch_main_run_with_sample_info(raw_data_with_two_samples,
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     mock_session = mock_open_kive.return_value
     mock_session.endpoints.datasets.post.side_effect = [
-        dict(url='/datasets/104', id=104),
-        dict(url='/datasets/105', id=105),
-        dict(url='/datasets/106', id=106)]
+        {'url': '/datasets/104', 'id': 104},
+        {'url': '/datasets/105', 'id': 105},
+        {'url': '/datasets/106', 'id': 106}]
 
     pipelines_config.denovo_main_pipeline_id = 495
     kive_watcher = KiveWatcher(pipelines_config)
@@ -1562,19 +1562,19 @@ def test_launch_main_run_with_sample_info(raw_data_with_two_samples,
         pipelines_config.micall_main_pipeline_id: '/containerapps/102',
         pipelines_config.denovo_main_pipeline_id: '/containerapps/103'}
     kive_watcher.app_args = {
-        pipelines_config.micall_main_pipeline_id: dict(
-            bad_cycles_csv='/containerargs/110',
-            fastq1='/containerargs/111',
-            fastq2='/containerargs/112',
-            sample_info_csv='/containerargs/113'),
-        pipelines_config.denovo_main_pipeline_id: dict(
-            bad_cycles_csv='/containerargs/114',
-            fastq1='/containerargs/115',
-            fastq2='/containerargs/116',
-            sample_info_csv='/containerargs/117')}
+        pipelines_config.micall_main_pipeline_id: {
+            'bad_cycles_csv': '/containerargs/110',
+            'fastq1': '/containerargs/111',
+            'fastq2': '/containerargs/112',
+            'sample_info_csv': '/containerargs/113'},
+        pipelines_config.denovo_main_pipeline_id: {
+            'bad_cycles_csv': '/containerargs/114',
+            'fastq1': '/containerargs/115',
+            'fastq2': '/containerargs/116',
+            'sample_info_csv': '/containerargs/117'}}
 
     folder_watcher = kive_watcher.add_folder(base_calls)
-    folder_watcher.batch = dict(url='/batches/101')
+    folder_watcher.batch = {'url': '/batches/101'}
     kive_watcher.add_sample_group(
         base_calls=base_calls,
         sample_group=SampleGroup('2110A',
@@ -1582,43 +1582,43 @@ def test_launch_main_run_with_sample_info(raw_data_with_two_samples,
                                   None),
                                  ('V3LOOP', None)))
     folder_watcher.add_run(
-        dict(id=106),
+        {'id': 106},
         PipelineType.FILTER_QUALITY)
 
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=106, state='C'),  # refresh run status
-        [dict(argument_name='bad_cycles_csv',
-              dataset='/datasets/107',
-              dataset_purged=False)]]  # get dataset list
-    mock_session.get.return_value.json.return_value = dict(url='/datasets/107',
-                                                           id=107)
+        {'id': 106, 'state': 'C'},  # refresh run status
+        [{'argument_name': 'bad_cycles_csv',
+              'dataset': '/datasets/107',
+              'dataset_purged': False}]]  # get dataset list
+    mock_session.get.return_value.json.return_value = {'url': '/datasets/107',
+                                                           'id': 107}
 
     kive_watcher.poll_runs()
 
-    assert [call(json=dict(app='/containerapps/103',
-                           datasets=[dict(argument='/containerargs/114',
-                                          dataset='/datasets/107'),
-                                     dict(argument='/containerargs/115',
-                                          dataset='/datasets/104'),
-                                     dict(argument='/containerargs/116',
-                                          dataset='/datasets/105'),
-                                     dict(argument='/containerargs/117',
-                                          dataset='/datasets/106')],
-                           name='MiCall denovo main on 2110A-V3LOOP_S13',
-                           batch='/batches/101',
-                           groups_allowed=['Everyone'])),
-            call(json=dict(app='/containerapps/102',
-                           datasets=[dict(argument='/containerargs/110',
-                                          dataset='/datasets/107'),
-                                     dict(argument='/containerargs/111',
-                                          dataset='/datasets/104'),
-                                     dict(argument='/containerargs/112',
-                                          dataset='/datasets/105'),
-                                     dict(argument='/containerargs/113',
-                                          dataset='/datasets/106')],
-                           name='MiCall main on 2110A-V3LOOP_S13',
-                           batch='/batches/101',
-                           groups_allowed=['Everyone']))
+    assert [call(json={'app': '/containerapps/103',
+                           'datasets': [{'argument': '/containerargs/114',
+                                          'dataset': '/datasets/107'},
+                                     {'argument': '/containerargs/115',
+                                          'dataset': '/datasets/104'},
+                                     {'argument': '/containerargs/116',
+                                          'dataset': '/datasets/105'},
+                                     {'argument': '/containerargs/117',
+                                          'dataset': '/datasets/106'}],
+                           'name': 'MiCall denovo main on 2110A-V3LOOP_S13',
+                           'batch': '/batches/101',
+                           'groups_allowed': ['Everyone']}),
+            call(json={'app': '/containerapps/102',
+                           'datasets': [{'argument': '/containerargs/110',
+                                          'dataset': '/datasets/107'},
+                                     {'argument': '/containerargs/111',
+                                          'dataset': '/datasets/104'},
+                                     {'argument': '/containerargs/112',
+                                          'dataset': '/datasets/105'},
+                                     {'argument': '/containerargs/113',
+                                          'dataset': '/datasets/106'}],
+                           'name': 'MiCall main on 2110A-V3LOOP_S13',
+                           'batch': '/batches/101',
+                           'groups_allowed': ['Everyone']})
             ] == mock_session.endpoints.containerruns.post.call_args_list
 
 
@@ -1643,21 +1643,21 @@ def test_sample_info_includes_micall_version(raw_data_with_two_samples,
         dataset_file.seek(0)  # Reset for actual upload
         filename = data['name']
         uploaded_contents[filename] = content
-        return dict(url=f'/datasets/{104 + len(uploaded_contents)}',
-                   id=104 + len(uploaded_contents))
+        return {'url': f'/datasets/{104 + len(uploaded_contents)}',
+                   'id': 104 + len(uploaded_contents)}
 
     mock_session.endpoints.datasets.post.side_effect = capture_upload
 
     # The version from the filter_quality pipeline
     expected_version = 'v7.18.1'
     mock_session.endpoints.containerapps.get.side_effect = lambda path: (
-        dict(container_name=f'micall:{expected_version}', id=int(str(path).strip('/')))
+        {'container_name': f'micall:{expected_version}', 'id': int(str(path).strip('/'))}
         if 'argument_list' not in str(path)
         else [
-            dict(name='bad_cycles_csv', url='/containerargs/110', type='I', app='/apps/102'),
-            dict(name='fastq1', url='/containerargs/111', type='I'),
-            dict(name='fastq2', url='/containerargs/112', type='I'),
-            dict(name='sample_info_csv', url='/containerargs/113', type='I')
+            {'name': 'bad_cycles_csv', 'url': '/containerargs/110', 'type': 'I', 'app': '/apps/102'},
+            {'name': 'fastq1', 'url': '/containerargs/111', 'type': 'I'},
+            {'name': 'fastq2', 'url': '/containerargs/112', 'type': 'I'},
+            {'name': 'sample_info_csv', 'url': '/containerargs/113', 'type': 'I'}
         ]
     )
 
@@ -1667,19 +1667,19 @@ def test_sample_info_includes_micall_version(raw_data_with_two_samples,
         pipelines_config.micall_main_pipeline_id: '/containerapps/102',
         pipelines_config.denovo_main_pipeline_id: '/containerapps/103'}
     kive_watcher.app_args = {
-        pipelines_config.micall_main_pipeline_id: dict(
-            bad_cycles_csv='/containerargs/110',
-            fastq1='/containerargs/111',
-            fastq2='/containerargs/112',
-            sample_info_csv='/containerargs/113'),
-        pipelines_config.denovo_main_pipeline_id: dict(
-            bad_cycles_csv='/containerargs/114',
-            fastq1='/containerargs/115',
-            fastq2='/containerargs/116',
-            sample_info_csv='/containerargs/117')}
+        pipelines_config.micall_main_pipeline_id: {
+            'bad_cycles_csv': '/containerargs/110',
+            'fastq1': '/containerargs/111',
+            'fastq2': '/containerargs/112',
+            'sample_info_csv': '/containerargs/113'},
+        pipelines_config.denovo_main_pipeline_id: {
+            'bad_cycles_csv': '/containerargs/114',
+            'fastq1': '/containerargs/115',
+            'fastq2': '/containerargs/116',
+            'sample_info_csv': '/containerargs/117'}}
 
     folder_watcher = kive_watcher.add_folder(base_calls)
-    folder_watcher.batch = dict(url='/batches/101')
+    folder_watcher.batch = {'url': '/batches/101'}
     kive_watcher.add_sample_group(
         base_calls=base_calls,
         sample_group=SampleGroup('2110A',
@@ -1687,23 +1687,23 @@ def test_sample_info_includes_micall_version(raw_data_with_two_samples,
                                   None),
                                  ('V3LOOP', None)))
     folder_watcher.add_run(
-        dict(id=106),
+        {'id': 106},
         PipelineType.FILTER_QUALITY)
 
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=106, state='C'),
-        [dict(argument_name='bad_cycles_csv',
-              dataset='/datasets/107',
-              dataset_purged=False)]]
-    mock_session.get.return_value.json.return_value = dict(url='/datasets/107',
-                                                           id=107)
+        {'id': 106, 'state': 'C'},
+        [{'argument_name': 'bad_cycles_csv',
+              'dataset': '/datasets/107',
+              'dataset_purged': False}]]
+    mock_session.get.return_value.json.return_value = {'url': '/datasets/107',
+                                                           'id': 107}
 
     kive_watcher.poll_runs()
 
     # Get the sample_info CSV that was uploaded
     # Find the sample_info file by name
     sample_info_filename = None
-    for filename in uploaded_contents.keys():
+    for filename in uploaded_contents.keys():  # noqa: SIM118
         if '_info.csv' in filename:
             sample_info_filename = filename
             break
@@ -1745,8 +1745,8 @@ def test_sample_info_version_from_filter_quality(raw_data_with_two_samples,
         dataset_file.seek(0)  # Reset for actual upload
         filename = data['name']
         uploaded_contents[filename] = content
-        return dict(url=f'/datasets/{104 + len(uploaded_contents)}',
-                   id=104 + len(uploaded_contents))
+        return {'url': f'/datasets/{104 + len(uploaded_contents)}',
+                   'id': 104 + len(uploaded_contents)}
 
     mock_session.endpoints.datasets.post.side_effect = capture_upload
 
@@ -1757,19 +1757,19 @@ def test_sample_info_version_from_filter_quality(raw_data_with_two_samples,
     def get_container_app(path):
         if 'argument_list' in str(path):
             return [
-                dict(name='bad_cycles_csv', url='/containerargs/110', type='I', app='/apps/102'),
-                dict(name='fastq1', url='/containerargs/111', type='I'),
-                dict(name='fastq2', url='/containerargs/112', type='I'),
-                dict(name='sample_info_csv', url='/containerargs/113', type='I')
+                {'name': 'bad_cycles_csv', 'url': '/containerargs/110', 'type': 'I', 'app': '/apps/102'},
+                {'name': 'fastq1', 'url': '/containerargs/111', 'type': 'I'},
+                {'name': 'fastq2', 'url': '/containerargs/112', 'type': 'I'},
+                {'name': 'sample_info_csv', 'url': '/containerargs/113', 'type': 'I'}
             ]
         # Return different versions based on pipeline ID
         path_str = str(path).strip('/')
         if path_str == str(pipelines_config.micall_filter_quality_pipeline_id):
-            return dict(container_name=f'micall:{filter_quality_version}',
-                       id=pipelines_config.micall_filter_quality_pipeline_id)
+            return {'container_name': f'micall:{filter_quality_version}',
+                       'id': pipelines_config.micall_filter_quality_pipeline_id}
         else:
-            return dict(container_name=f'micall:{main_pipeline_version}',
-                       id=int(path_str))
+            return {'container_name': f'micall:{main_pipeline_version}',
+                       'id': int(path_str)}
 
     mock_session.endpoints.containerapps.get.side_effect = get_container_app
 
@@ -1779,19 +1779,19 @@ def test_sample_info_version_from_filter_quality(raw_data_with_two_samples,
         pipelines_config.micall_main_pipeline_id: '/containerapps/102',
         pipelines_config.denovo_main_pipeline_id: '/containerapps/103'}
     kive_watcher.app_args = {
-        pipelines_config.micall_main_pipeline_id: dict(
-            bad_cycles_csv='/containerargs/110',
-            fastq1='/containerargs/111',
-            fastq2='/containerargs/112',
-            sample_info_csv='/containerargs/113'),
-        pipelines_config.denovo_main_pipeline_id: dict(
-            bad_cycles_csv='/containerargs/114',
-            fastq1='/containerargs/115',
-            fastq2='/containerargs/116',
-            sample_info_csv='/containerargs/117')}
+        pipelines_config.micall_main_pipeline_id: {
+            'bad_cycles_csv': '/containerargs/110',
+            'fastq1': '/containerargs/111',
+            'fastq2': '/containerargs/112',
+            'sample_info_csv': '/containerargs/113'},
+        pipelines_config.denovo_main_pipeline_id: {
+            'bad_cycles_csv': '/containerargs/114',
+            'fastq1': '/containerargs/115',
+            'fastq2': '/containerargs/116',
+            'sample_info_csv': '/containerargs/117'}}
 
     folder_watcher = kive_watcher.add_folder(base_calls)
-    folder_watcher.batch = dict(url='/batches/101')
+    folder_watcher.batch = {'url': '/batches/101'}
     kive_watcher.add_sample_group(
         base_calls=base_calls,
         sample_group=SampleGroup('2110A',
@@ -1799,22 +1799,22 @@ def test_sample_info_version_from_filter_quality(raw_data_with_two_samples,
                                   None),
                                  ('V3LOOP', None)))
     folder_watcher.add_run(
-        dict(id=106),
+        {'id': 106},
         PipelineType.FILTER_QUALITY)
 
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=106, state='C'),
-        [dict(argument_name='bad_cycles_csv',
-              dataset='/datasets/107',
-              dataset_purged=False)]]
-    mock_session.get.return_value.json.return_value = dict(url='/datasets/107',
-                                                           id=107)
+        {'id': 106, 'state': 'C'},
+        [{'argument_name': 'bad_cycles_csv',
+              'dataset': '/datasets/107',
+              'dataset_purged': False}]]
+    mock_session.get.return_value.json.return_value = {'url': '/datasets/107',
+                                                           'id': 107}
 
     kive_watcher.poll_runs()
 
     # Get the sample_info CSV that was uploaded
     sample_info_filename = None
-    for filename in uploaded_contents.keys():
+    for filename in uploaded_contents.keys():  # noqa: SIM118
         if '_info.csv' in filename:
             sample_info_filename = filename
             break
@@ -1846,7 +1846,7 @@ def test_append_version_to_sample_info(mock_open_kive, pipelines_config):
     def get_container_app(path):
         if 'argument_list' in str(path):
             return []
-        return dict(container_name='micall:v7.18.1', id=495)
+        return {'container_name': 'micall:v7.18.1', 'id': 495}
 
     mock_session.endpoints.containerapps.get.side_effect = get_container_app
 
@@ -1857,7 +1857,7 @@ def test_append_version_to_sample_info(mock_open_kive, pipelines_config):
         dataset_file = files['dataset_file']
         uploaded_content = dataset_file.read()
         dataset_file.seek(0)
-        return dict(url='/datasets/200', id=200)
+        return {'url': '/datasets/200', 'id': 200}
 
     mock_session.endpoints.datasets.post.side_effect = capture_upload
 
@@ -1865,7 +1865,7 @@ def test_append_version_to_sample_info(mock_open_kive, pipelines_config):
     pipelines_config.denovo_main_pipeline_id = 495
     kive_watcher = KiveWatcher(pipelines_config)
 
-    original_dataset = dict(url='/datasets/150', id=150)
+    original_dataset = {'url': '/datasets/150', 'id': 150}
     new_dataset = kive_watcher.append_version_to_sample_info(
         original_dataset,
         pipelines_config.denovo_main_pipeline_id,
@@ -1900,7 +1900,7 @@ def test_append_version_deduplicates(mock_open_kive, pipelines_config):
     def get_container_app(path):
         if 'argument_list' in str(path):
             return []
-        return dict(container_name='micall:v7.15.0', id=495)
+        return {'container_name': 'micall:v7.15.0', 'id': 495}
 
     mock_session.endpoints.containerapps.get.side_effect = get_container_app
 
@@ -1911,7 +1911,7 @@ def test_append_version_deduplicates(mock_open_kive, pipelines_config):
         dataset_file = files['dataset_file']
         uploaded_content = dataset_file.read()
         dataset_file.seek(0)
-        return dict(url='/datasets/201', id=201)
+        return {'url': '/datasets/201', 'id': 201}
 
     mock_session.endpoints.datasets.post.side_effect = capture_upload
 
@@ -1919,7 +1919,7 @@ def test_append_version_deduplicates(mock_open_kive, pipelines_config):
     pipelines_config.denovo_main_pipeline_id = 495
     kive_watcher = KiveWatcher(pipelines_config)
 
-    original_dataset = dict(url='/datasets/150', id=150)
+    original_dataset = {'url': '/datasets/150', 'id': 150}
     new_dataset = kive_watcher.append_version_to_sample_info(
         original_dataset,
         pipelines_config.denovo_main_pipeline_id,
@@ -1954,7 +1954,7 @@ def test_append_version_rejects_semicolon_in_new_version(mock_open_kive, pipelin
     def get_container_app(path):
         if 'argument_list' in str(path):
             return []
-        return dict(container_name='micall:v7.18;bad', id=495)
+        return {'container_name': 'micall:v7.18;bad', 'id': 495}
 
     mock_session.endpoints.containerapps.get.side_effect = get_container_app
 
@@ -1962,7 +1962,7 @@ def test_append_version_rejects_semicolon_in_new_version(mock_open_kive, pipelin
     pipelines_config.denovo_main_pipeline_id = 495
     kive_watcher = KiveWatcher(pipelines_config)
 
-    original_dataset = dict(url='/datasets/150', id=150)
+    original_dataset = {'url': '/datasets/150', 'id': 150}
 
     # Should raise ValueError
     with pytest.raises(ValueError, match=r"Version string contains semicolon delimiter: v7\.18;bad"):
@@ -1986,7 +1986,7 @@ def test_append_version_rejects_semicolon_in_existing_version(mock_open_kive, pi
     def get_container_app(path):
         if 'argument_list' in str(path):
             return []
-        return dict(container_name='micall:v7.18.1', id=495)
+        return {'container_name': 'micall:v7.18.1', 'id': 495}
 
     mock_session.endpoints.containerapps.get.side_effect = get_container_app
 
@@ -1994,7 +1994,7 @@ def test_append_version_rejects_semicolon_in_existing_version(mock_open_kive, pi
     pipelines_config.denovo_main_pipeline_id = 495
     kive_watcher = KiveWatcher(pipelines_config)
 
-    original_dataset = dict(url='/datasets/150', id=150)
+    original_dataset = {'url': '/datasets/150', 'id': 150}
 
     # Should raise ValueError because after split, one element will be empty string
     with pytest.raises(ValueError, match=r"Version string contains empty version"):
@@ -2024,12 +2024,12 @@ def test_launch_main_run_long_name(raw_data_with_two_samples, mock_open_kive, pi
 
     kive_watcher.poll_runs()
 
-    mock_session.endpoints.containerruns.post.assert_called_once_with(json=dict(
-        app=ANY,
-        datasets=ANY,
-        name='MiCall main on 2110A-V3LOOP-987654321REALLYVERYLONGNA..._S13',
-        batch=ANY,
-        groups_allowed=['Everyone']))
+    mock_session.endpoints.containerruns.post.assert_called_once_with(json={
+        'app': ANY,
+        'datasets': ANY,
+        'name': 'MiCall main on 2110A-V3LOOP-987654321REALLYVERYLONGNA..._S13',
+        'batch': ANY,
+        'groups_allowed': ['Everyone']})
 
 
 def rename_fastq_files(base_calls, old_file_prefix, new_file_prefix):
@@ -2106,16 +2106,16 @@ def test_launch_midi_run(raw_data_with_hcv_pair, mock_open_kive, pipelines_confi
 
     kive_watcher.poll_runs()
 
-    assert [call(json=dict(name='MiCall main on 2130A-HCV_S15',
-                           batch=ANY,
-                           app=ANY,
-                           datasets=ANY,
-                           groups_allowed=['Everyone'])),
-            call(json=dict(name='MiCall main on 2130AMIDI-MidHCV_S16',
-                           batch=ANY,
-                           app=ANY,
-                           datasets=ANY,
-                           groups_allowed=['Everyone']))
+    assert [call(json={'name': 'MiCall main on 2130A-HCV_S15',
+                           'batch': ANY,
+                           'app': ANY,
+                           'datasets': ANY,
+                           'groups_allowed': ['Everyone']}),
+            call(json={'name': 'MiCall main on 2130AMIDI-MidHCV_S16',
+                           'batch': ANY,
+                           'app': ANY,
+                           'datasets': ANY,
+                           'groups_allowed': ['Everyone']})
             ] == mock_session.endpoints.containerruns.post.call_args_list
 
 
@@ -2127,14 +2127,14 @@ def test_launch_resistance_run(raw_data_with_two_samples, mock_open_kive, pipeli
     kive_watcher.app_urls = {
         pipelines_config.micall_resistance_pipeline_id: '/containerapps/103'}
     kive_watcher.app_args = {
-        pipelines_config.micall_resistance_pipeline_id: dict(
-            main_amino_csv='/containerargs/104',
-            midi_amino_csv='/containerargs/105',
-            main_nuc_csv='/containerargs/106')}
+        pipelines_config.micall_resistance_pipeline_id: {
+            'main_amino_csv': '/containerargs/104',
+            'midi_amino_csv': '/containerargs/105',
+            'main_nuc_csv': '/containerargs/106'}}
 
     folder_watcher = kive_watcher.add_folder(base_calls)
-    folder_watcher.batch = dict(url='/batches/101')
-    folder_watcher.add_run(dict(id=106),
+    folder_watcher.batch = {'url': '/batches/101'}
+    folder_watcher.add_run({'id': 106},
                            PipelineType.FILTER_QUALITY,
                            is_complete=True)
     sample_watcher = kive_watcher.add_sample_group(
@@ -2144,38 +2144,38 @@ def test_launch_resistance_run(raw_data_with_two_samples, mock_open_kive, pipeli
                                   None),
                                  ('V3LOOP', None)))
     folder_watcher.add_run(
-        dict(id=107),
+        {'id': 107},
         PipelineType.MAIN,
         sample_watcher)
 
     kive_watcher.check_session()
     mock_session = kive_watcher.session
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=107, state='C'),  # refresh run state
-        [dict(dataset='/datasets/111/',
-              argument_type='O',
-              argument_name='amino_csv'),
-         dict(dataset='/datasets/112/',
-              argument_type='O',
-              argument_name='nuc_csv')]]  # run datasets
+        {'id': 107, 'state': 'C'},  # refresh run state
+        [{'dataset': '/datasets/111/',
+              'argument_type': 'O',
+              'argument_name': 'amino_csv'},
+         {'dataset': '/datasets/112/',
+              'argument_type': 'O',
+              'argument_name': 'nuc_csv'}]]  # run datasets
     mock_session.get.return_value.json.side_effect = [
-        dict(url='/datasets/111/', id=111),
-        dict(url='/datasets/111/', id=111),
-        dict(url='/datasets/112/', id=112)]
+        {'url': '/datasets/111/', 'id': 111},
+        {'url': '/datasets/111/', 'id': 111},
+        {'url': '/datasets/112/', 'id': 112}]
 
     kive_watcher.poll_runs()
 
-    mock_session.endpoints.containerruns.post.assert_called_once_with(json=dict(
-        app='/containerapps/103',
-        datasets=[dict(argument='/containerargs/104',
-                       dataset='/datasets/111/'),
-                  dict(argument='/containerargs/105',
-                       dataset='/datasets/111/'),
-                  dict(argument='/containerargs/106',
-                       dataset='/datasets/112/')],
-        name='MiCall resistance on 2110A',
-        batch='/batches/101',
-        groups_allowed=['Everyone']))
+    mock_session.endpoints.containerruns.post.assert_called_once_with(json={
+        'app': '/containerapps/103',
+        'datasets': [{'argument': '/containerargs/104',
+                       'dataset': '/datasets/111/'},
+                  {'argument': '/containerargs/105',
+                       'dataset': '/datasets/111/'},
+                  {'argument': '/containerargs/106',
+                       'dataset': '/datasets/112/'}],
+        'name': 'MiCall resistance on 2110A',
+        'batch': '/batches/101',
+        'groups_allowed': ['Everyone']})
 
 
 def test_launch_proviral_run(raw_data_with_two_samples, mock_open_kive):
@@ -2190,15 +2190,15 @@ def test_launch_proviral_run(raw_data_with_two_samples, mock_open_kive):
     kive_watcher.app_urls = {
         pipelines_config.proviral_pipeline_id: '/containerapps/103'}
     kive_watcher.app_args = {
-        pipelines_config.proviral_pipeline_id: dict(
-            sample_info_csv='/containerargs/103',
-            contigs_csv='/containerargs/104',
-            conseqs_csv='/containerargs/105',
-            cascade_csv='/containerargs/106')}
+        pipelines_config.proviral_pipeline_id: {
+            'sample_info_csv': '/containerargs/103',
+            'contigs_csv': '/containerargs/104',
+            'conseqs_csv': '/containerargs/105',
+            'cascade_csv': '/containerargs/106'}}
 
     folder_watcher = kive_watcher.add_folder(base_calls)
-    folder_watcher.batch = dict(url='/batches/101')
-    folder_watcher.add_run(dict(id=106),
+    folder_watcher.batch = {'url': '/batches/101'}
+    folder_watcher.add_run({'id': 106},
                            PipelineType.FILTER_QUALITY,
                            is_complete=True)
     sample_watcher = kive_watcher.add_sample_group(
@@ -2208,7 +2208,7 @@ def test_launch_proviral_run(raw_data_with_two_samples, mock_open_kive):
                                   None),
                                  ('HIVNFLDNA', None)))
     folder_watcher.add_run(
-        dict(id=107),
+        {'id': 107},
         PipelineType.DENOVO_MAIN,
         sample_watcher)
 
@@ -2220,52 +2220,52 @@ def test_launch_proviral_run(raw_data_with_two_samples, mock_open_kive):
     mock_get_response.content = b"sample,micall_version\n2120A,v7.15.0\n"
     mock_session.get.return_value = mock_get_response
     mock_get_response.json.side_effect = [
-        dict(url='/datasets/110/', id=110),
-        dict(url='/datasets/111/', id=111),
-        dict(url='/datasets/112/', id=112),
-        dict(url='/datasets/113/', id=113)]
+        {'url': '/datasets/110/', 'id': 110},
+        {'url': '/datasets/111/', 'id': 111},
+        {'url': '/datasets/112/', 'id': 112},
+        {'url': '/datasets/113/', 'id': 113}]
 
     # Mock for container app version lookup
     def get_container_app(path):
         if 'argument_list' in str(path):
             return []
-        return dict(container_name='micall:v7.18.1', id=43)
+        return {'container_name': 'micall:v7.18.1', 'id': 43}
 
     mock_session.endpoints.containerapps.get.side_effect = get_container_app
 
     # Mock for uploading the updated sample_info
-    mock_session.endpoints.datasets.post.return_value = dict(url='/datasets/200/', id=200)
+    mock_session.endpoints.datasets.post.return_value = {'url': '/datasets/200/', 'id': 200}
 
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=107, state='C'),  # refresh run state
-        [dict(dataset='/datasets/110/',
-              argument_type='I',
-              argument_name='sample_info_csv'),
-         dict(dataset='/datasets/111/',
-              argument_type='O',
-              argument_name='unstitched_contigs_csv'),
-         dict(dataset='/datasets/112/',
-              argument_type='O',
-              argument_name='unstitched_conseq_csv'),
-         dict(dataset='/datasets/113/',
-              argument_type='O',
-              argument_name='unstitched_cascade_csv')]]  # run datasets
+        {'id': 107, 'state': 'C'},  # refresh run state
+        [{'dataset': '/datasets/110/',
+              'argument_type': 'I',
+              'argument_name': 'sample_info_csv'},
+         {'dataset': '/datasets/111/',
+              'argument_type': 'O',
+              'argument_name': 'unstitched_contigs_csv'},
+         {'dataset': '/datasets/112/',
+              'argument_type': 'O',
+              'argument_name': 'unstitched_conseq_csv'},
+         {'dataset': '/datasets/113/',
+              'argument_type': 'O',
+              'argument_name': 'unstitched_cascade_csv'}]]  # run datasets
 
     kive_watcher.poll_runs()
 
-    mock_session.endpoints.containerruns.post.assert_called_once_with(json=dict(
-        app='/containerapps/103',
-        datasets=[dict(argument='/containerargs/103',
-                       dataset='/datasets/200/'),  # Updated sample_info with chained version
-                  dict(argument='/containerargs/104',
-                       dataset='/datasets/111/'),
-                  dict(argument='/containerargs/105',
-                       dataset='/datasets/112/'),
-                  dict(argument='/containerargs/106',
-                       dataset='/datasets/113/')],
-        name='Proviral on 2120A',
-        batch='/batches/101',
-        groups_allowed=['Everyone']))
+    mock_session.endpoints.containerruns.post.assert_called_once_with(json={
+        'app': '/containerapps/103',
+        'datasets': [{'argument': '/containerargs/103',
+                       'dataset': '/datasets/200/'},  # Updated sample_info with chained version
+                  {'argument': '/containerargs/104',
+                       'dataset': '/datasets/111/'},
+                  {'argument': '/containerargs/105',
+                       'dataset': '/datasets/112/'},
+                  {'argument': '/containerargs/106',
+                       'dataset': '/datasets/113/'}],
+        'name': 'Proviral on 2120A',
+        'batch': '/batches/101',
+        'groups_allowed': ['Everyone']})
 
 
 def test_proviral_pipeline_chains_versions(raw_data_with_two_samples, mock_open_kive):
@@ -2288,18 +2288,18 @@ def test_proviral_pipeline_chains_versions(raw_data_with_two_samples, mock_open_
     def get_container_app(path):
         if 'argument_list' in str(path):
             return [
-                dict(name='sample_info_csv', url='/containerargs/103', type='I'),
-                dict(name='contigs_csv', url='/containerargs/104', type='I'),
-                dict(name='conseqs_csv', url='/containerargs/105', type='I'),
-                dict(name='cascade_csv', url='/containerargs/106', type='I')
+                {'name': 'sample_info_csv', 'url': '/containerargs/103', 'type': 'I'},
+                {'name': 'contigs_csv', 'url': '/containerargs/104', 'type': 'I'},
+                {'name': 'conseqs_csv', 'url': '/containerargs/105', 'type': 'I'},
+                {'name': 'cascade_csv', 'url': '/containerargs/106', 'type': 'I'}
             ]
         path_str = str(path).strip('/')
         if path_str == str(pipelines_config.micall_filter_quality_pipeline_id):
-            return dict(container_name=f'micall:{filter_quality_version}', id=42)
+            return {'container_name': f'micall:{filter_quality_version}', 'id': 42}
         elif path_str == str(pipelines_config.denovo_main_pipeline_id):
-            return dict(container_name=f'micall:{denovo_main_version}', id=43)
+            return {'container_name': f'micall:{denovo_main_version}', 'id': 43}
         else:
-            return dict(container_name='micall:v7.19.0', id=int(path_str))
+            return {'container_name': 'micall:v7.19.0', 'id': int(path_str)}
 
     mock_session.endpoints.containerapps.get.side_effect = get_container_app
 
@@ -2309,10 +2309,10 @@ def test_proviral_pipeline_chains_versions(raw_data_with_two_samples, mock_open_
     mock_get_response.content = existing_sample_info
     mock_session.get.return_value = mock_get_response
     mock_session.get.return_value.json.side_effect = [
-        dict(url='/datasets/110/', id=110),
-        dict(url='/datasets/111/', id=111),
-        dict(url='/datasets/112/', id=112),
-        dict(url='/datasets/113/', id=113)]
+        {'url': '/datasets/110/', 'id': 110},
+        {'url': '/datasets/111/', 'id': 111},
+        {'url': '/datasets/112/', 'id': 112},
+        {'url': '/datasets/113/', 'id': 113}]
 
     # Capture the uploaded sample_info with chained version
     uploaded_sample_info = None
@@ -2322,7 +2322,7 @@ def test_proviral_pipeline_chains_versions(raw_data_with_two_samples, mock_open_
             dataset_file = files['dataset_file']
             uploaded_sample_info = dataset_file.read()
             dataset_file.seek(0)
-        return dict(url='/datasets/200/', id=200)
+        return {'url': '/datasets/200/', 'id': 200}
 
     mock_session.endpoints.datasets.post.side_effect = capture_upload
 
@@ -2330,15 +2330,15 @@ def test_proviral_pipeline_chains_versions(raw_data_with_two_samples, mock_open_
     kive_watcher.app_urls = {
         pipelines_config.proviral_pipeline_id: '/containerapps/103'}
     kive_watcher.app_args = {
-        pipelines_config.proviral_pipeline_id: dict(
-            sample_info_csv='/containerargs/103',
-            contigs_csv='/containerargs/104',
-            conseqs_csv='/containerargs/105',
-            cascade_csv='/containerargs/106')}
+        pipelines_config.proviral_pipeline_id: {
+            'sample_info_csv': '/containerargs/103',
+            'contigs_csv': '/containerargs/104',
+            'conseqs_csv': '/containerargs/105',
+            'cascade_csv': '/containerargs/106'}}
 
     folder_watcher = kive_watcher.add_folder(base_calls)
-    folder_watcher.batch = dict(url='/batches/101')
-    folder_watcher.add_run(dict(id=106),
+    folder_watcher.batch = {'url': '/batches/101'}
+    folder_watcher.add_run({'id': 106},
                            PipelineType.FILTER_QUALITY,
                            is_complete=True)
     sample_watcher = kive_watcher.add_sample_group(
@@ -2348,24 +2348,24 @@ def test_proviral_pipeline_chains_versions(raw_data_with_two_samples, mock_open_
                                   None),
                                  ('HIVNFLDNA', None)))
     folder_watcher.add_run(
-        dict(id=107),
+        {'id': 107},
         PipelineType.DENOVO_MAIN,
         sample_watcher)
 
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=107, state='C'),  # refresh run state
-        [dict(dataset='/datasets/110/',
-              argument_type='I',
-              argument_name='sample_info_csv'),
-         dict(dataset='/datasets/111/',
-              argument_type='O',
-              argument_name='unstitched_contigs_csv'),
-         dict(dataset='/datasets/112/',
-              argument_type='O',
-              argument_name='unstitched_conseq_csv'),
-         dict(dataset='/datasets/113/',
-              argument_type='O',
-              argument_name='unstitched_cascade_csv')]]  # run datasets
+        {'id': 107, 'state': 'C'},  # refresh run state
+        [{'dataset': '/datasets/110/',
+              'argument_type': 'I',
+              'argument_name': 'sample_info_csv'},
+         {'dataset': '/datasets/111/',
+              'argument_type': 'O',
+              'argument_name': 'unstitched_contigs_csv'},
+         {'dataset': '/datasets/112/',
+              'argument_type': 'O',
+              'argument_name': 'unstitched_conseq_csv'},
+         {'dataset': '/datasets/113/',
+              'argument_type': 'O',
+              'argument_name': 'unstitched_cascade_csv'}]]  # run datasets
 
     kive_watcher.poll_runs()
 
@@ -2389,8 +2389,8 @@ def test_skip_resistance_run(raw_data_with_two_samples, mock_open_kive, pipeline
     kive_watcher = KiveWatcher(pipelines_config)
 
     folder_watcher = kive_watcher.add_folder(base_calls)
-    folder_watcher.batch = dict(url='/batches/101')
-    folder_watcher.add_run(dict(id=106),
+    folder_watcher.batch = {'url': '/batches/101'}
+    folder_watcher.add_run({'id': 106},
                            PipelineType.FILTER_QUALITY,
                            is_complete=True)
     sample_watcher = kive_watcher.add_sample_group(
@@ -2400,7 +2400,7 @@ def test_skip_resistance_run(raw_data_with_two_samples, mock_open_kive, pipeline
                                   None),
                                  ('V3LOOP', None)))
     folder_watcher.add_run(
-        dict(id=107),
+        {'id': 107},
         PipelineType.MAIN,
         sample_watcher)
     kive_watcher.finish_folder(base_calls)
@@ -2408,16 +2408,16 @@ def test_skip_resistance_run(raw_data_with_two_samples, mock_open_kive, pipeline
     kive_watcher.check_session()
     mock_session = kive_watcher.session
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=107, state='C'),  # refresh run state
-        [dict(dataset='/datasets/111/',
-              argument_type='O',
-              argument_name='amino_csv'),
-         dict(dataset='/datasets/112/',
-              argument_type='O',
-              argument_name='nuc_csv')]]  # run datasets
+        {'id': 107, 'state': 'C'},  # refresh run state
+        [{'dataset': '/datasets/111/',
+              'argument_type': 'O',
+              'argument_name': 'amino_csv'},
+         {'dataset': '/datasets/112/',
+              'argument_type': 'O',
+              'argument_name': 'nuc_csv'}]]  # run datasets
 
     with patch.object(kive_watcher, 'run_collation_pipeline',
-                      return_value=dict(id='702', state='N')) as mock_collate:
+                      return_value={'id': '702', 'state': 'N'}) as mock_collate:
         kive_watcher.poll_runs()
 
     mock_session.endpoints.containerruns.post.assert_not_called()
@@ -2438,9 +2438,9 @@ def test_resistance_run_missing_input(raw_data_with_two_samples,
                     ('V3LOOP', None)))
     mock_session = kive_watcher.session
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=107, state='C'),  # refresh run state
-        [dict(dataset='/datasets/111/',
-              argument_name='fail_csv')]]  # run datasets
+        {'id': 107, 'state': 'C'},  # refresh run state
+        [{'dataset': '/datasets/111/',
+              'argument_name': 'fail_csv'}]]  # run datasets
 
     with pytest.raises(RuntimeError, match=r'Polling sample group 2110A failed.'):
         kive_watcher.poll_runs()
@@ -2462,7 +2462,7 @@ def test_poll_main_run_cancelled(raw_data_with_two_samples,
                     ('V3LOOP', None)))
     mock_session = kive_watcher.session
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=107, state='X')]  # refresh run state
+        {'id': 107, 'state': 'X'}]  # refresh run state
 
     kive_watcher.poll_runs()
 
@@ -2483,44 +2483,44 @@ def test_launch_hcv_resistance_run(raw_data_with_hcv_pair, mock_open_kive, pipel
     folder_watcher, = kive_watcher.folder_watchers.values()
     sample_watcher, = folder_watcher.sample_watchers
     folder_watcher.add_run(
-        dict(id=108),
+        {'id': 108},
         PipelineType.MIDI,
         sample_watcher)
 
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=107, state='C'),  # refresh run state for main run
-        [dict(dataset='/datasets/111/',
-              argument_type='O',
-              argument_name='amino_csv'),
-         dict(dataset='/datasets/112/',
-              argument_type='O',
-              argument_name='nuc_csv')],  # run datasets
-        dict(id=108, state='C'),  # refresh run state for midi run
-        [dict(dataset='/datasets/113/',
-              argument_type='O',
-              argument_name='amino_csv'),
-         dict(dataset='/datasets/114/',
-              argument_type='O',
-              argument_name='nuc_csv')]]  # run datasets
+        {'id': 107, 'state': 'C'},  # refresh run state for main run
+        [{'dataset': '/datasets/111/',
+              'argument_type': 'O',
+              'argument_name': 'amino_csv'},
+         {'dataset': '/datasets/112/',
+              'argument_type': 'O',
+              'argument_name': 'nuc_csv'}],  # run datasets
+        {'id': 108, 'state': 'C'},  # refresh run state for midi run
+        [{'dataset': '/datasets/113/',
+              'argument_type': 'O',
+              'argument_name': 'amino_csv'},
+         {'dataset': '/datasets/114/',
+              'argument_type': 'O',
+              'argument_name': 'nuc_csv'}]]  # run datasets
     mock_session.get.reset_mock(side_effect=True)
     mock_session.get.return_value.json.side_effect = [
-        dict(url='/datasets/111/', id=111),
-        dict(url='/datasets/112/', id=112),
-        dict(url='/datasets/113/', id=113)]
+        {'url': '/datasets/111/', 'id': 111},
+        {'url': '/datasets/112/', 'id': 112},
+        {'url': '/datasets/113/', 'id': 113}]
 
     kive_watcher.poll_runs()
 
-    mock_session.endpoints.containerruns.post.assert_called_once_with(json=dict(
-        app=ANY,
-        datasets=[dict(argument=ANY,
-                       dataset='/datasets/111/'),
-                  dict(argument=ANY,
-                       dataset='/datasets/112/'),
-                  dict(argument=ANY,
-                       dataset='/datasets/113/')],
-        name='MiCall resistance on 2130A',
-        batch=ANY,
-        groups_allowed=['Everyone']))
+    mock_session.endpoints.containerruns.post.assert_called_once_with(json={
+        'app': ANY,
+        'datasets': [{'argument': ANY,
+                       'dataset': '/datasets/111/'},
+                  {'argument': ANY,
+                       'dataset': '/datasets/112/'},
+                  {'argument': ANY,
+                       'dataset': '/datasets/113/'}],
+        'name': 'MiCall resistance on 2130A',
+        'batch': ANY,
+        'groups_allowed': ['Everyone']})
 
 
 def test_launch_hcv_triplet_resistance_run(raw_data_with_hcv_pair, mock_open_kive, pipelines_config):
@@ -2551,7 +2551,7 @@ def test_launch_hcv_triplet_resistance_run(raw_data_with_hcv_pair, mock_open_kiv
     folder_watcher, = kive_watcher.folder_watchers.values()
     sample_watcher, = folder_watcher.sample_watchers
     folder_watcher.add_run(
-        dict(id=108),
+        {'id': 108},
         PipelineType.MIDI,
         sample_watcher)
     sample_watcher2 = kive_watcher.add_sample_group(
@@ -2561,63 +2561,63 @@ def test_launch_hcv_triplet_resistance_run(raw_data_with_hcv_pair, mock_open_kiv
                                   '2130AMIDI-MidHCV_S16_L001_R1_001.fastq.gz'),
                                  ('HCV', 'MidHCV')))
     folder_watcher.add_run(
-        dict(id=109),
+        {'id': 109},
         PipelineType.MAIN,
         sample_watcher2)
     folder_watcher.add_run(
-        dict(id=108),
+        {'id': 108},
         PipelineType.MIDI,
         sample_watcher2)
 
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=107, state='C'),  # refresh run state for main run
-        [dict(dataset='/datasets/111/',
-              argument_type='O',
-              argument_name='amino_csv'),
-         dict(dataset='/datasets/121/',
-              argument_type='O',
-              argument_name='nuc_csv')],  # run datasets
-        dict(id=108, state='C'),  # refresh run state for midi run
-        [dict(dataset='/datasets/112/',
-              argument_type='O',
-              argument_name='amino_csv'),
-         dict(dataset='/datasets/122/',
-              argument_type='O',
-              argument_name='nuc_csv')],  # run datasets
-        dict(id=109, state='C'),  # refresh run state for other main run
-        [dict(dataset='/datasets/113/',
-              argument_type='O',
-              argument_name='amino_csv'),
-         dict(dataset='/datasets/123/',
-              argument_type='O',
-              argument_name='nuc_csv')]]  # run datasets
+        {'id': 107, 'state': 'C'},  # refresh run state for main run
+        [{'dataset': '/datasets/111/',
+              'argument_type': 'O',
+              'argument_name': 'amino_csv'},
+         {'dataset': '/datasets/121/',
+              'argument_type': 'O',
+              'argument_name': 'nuc_csv'}],  # run datasets
+        {'id': 108, 'state': 'C'},  # refresh run state for midi run
+        [{'dataset': '/datasets/112/',
+              'argument_type': 'O',
+              'argument_name': 'amino_csv'},
+         {'dataset': '/datasets/122/',
+              'argument_type': 'O',
+              'argument_name': 'nuc_csv'}],  # run datasets
+        {'id': 109, 'state': 'C'},  # refresh run state for other main run
+        [{'dataset': '/datasets/113/',
+              'argument_type': 'O',
+              'argument_name': 'amino_csv'},
+         {'dataset': '/datasets/123/',
+              'argument_type': 'O',
+              'argument_name': 'nuc_csv'}]]  # run datasets
     mock_session.get.reset_mock(side_effect=True)
     mock_session.get.return_value.json.side_effect = [
-        dict(url='/datasets/111/', id=111),
-        dict(url='/datasets/112/', id=112),
-        dict(url='/datasets/121/', id=121),
-        dict(url='/datasets/113/', id=113),
-        dict(url='/datasets/112/', id=112),
-        dict(url='/datasets/123/', id=123)]
-    mock_session.endpoints.containerruns.post.return_value = dict(id=None)
+        {'url': '/datasets/111/', 'id': 111},
+        {'url': '/datasets/112/', 'id': 112},
+        {'url': '/datasets/121/', 'id': 121},
+        {'url': '/datasets/113/', 'id': 113},
+        {'url': '/datasets/112/', 'id': 112},
+        {'url': '/datasets/123/', 'id': 123}]
+    mock_session.endpoints.containerruns.post.return_value = {'id': None}
 
     kive_watcher.poll_runs()
 
     expected_calls = [
-        call(json=dict(app=ANY,
-                       datasets=[dict(argument=ANY, dataset='/datasets/111/'),
-                                 dict(argument=ANY, dataset='/datasets/112/'),
-                                 dict(argument=ANY, dataset='/datasets/121/')],
-                       name='MiCall resistance on 2130A',
-                       batch=ANY,
-                       groups_allowed=['Everyone'])),
-        call(json=dict(app=ANY,
-                       datasets=[dict(argument=ANY, dataset='/datasets/113/'),
-                                 dict(argument=ANY, dataset='/datasets/112/'),
-                                 dict(argument=ANY, dataset='/datasets/123/')],
-                       name='MiCall resistance on 2130A',
-                       batch=ANY,
-                       groups_allowed=['Everyone']))]
+        call(json={'app': ANY,
+                       'datasets': [{'argument': ANY, 'dataset': '/datasets/111/'},
+                                 {'argument': ANY, 'dataset': '/datasets/112/'},
+                                 {'argument': ANY, 'dataset': '/datasets/121/'}],
+                       'name': 'MiCall resistance on 2130A',
+                       'batch': ANY,
+                       'groups_allowed': ['Everyone']}),
+        call(json={'app': ANY,
+                       'datasets': [{'argument': ANY, 'dataset': '/datasets/113/'},
+                                 {'argument': ANY, 'dataset': '/datasets/112/'},
+                                 {'argument': ANY, 'dataset': '/datasets/123/'}],
+                       'name': 'MiCall resistance on 2130A',
+                       'batch': ANY,
+                       'groups_allowed': ['Everyone']})]
     assert expected_calls == mock_session.endpoints.containerruns.post.mock_calls
 
 
@@ -2631,30 +2631,30 @@ def test_launch_mixed_hcv_run(raw_data_with_hcv_pair, mock_open_kive, pipelines_
         pipelines_config.micall_main_pipeline_id: '/containerapps/103',
         pipelines_config.mixed_hcv_pipeline_id: '/containerapps/104'}
     kive_watcher.app_args = {
-        pipelines_config.micall_filter_quality_pipeline_id: dict(
-            quality_csv='/containerargs/105'),
-        pipelines_config.micall_main_pipeline_id: dict(
-            fastq1='/containerargs/106',
-            fastq2='/containerargs/107',
-            bad_cycles_csv='/containerargs/108'),
-        pipelines_config.mixed_hcv_pipeline_id: dict(
-            fastq1='/containerargs/109',
-            fastq2='/containerargs/110')}
+        pipelines_config.micall_filter_quality_pipeline_id: {
+            'quality_csv': '/containerargs/105'},
+        pipelines_config.micall_main_pipeline_id: {
+            'fastq1': '/containerargs/106',
+            'fastq2': '/containerargs/107',
+            'bad_cycles_csv': '/containerargs/108'},
+        pipelines_config.mixed_hcv_pipeline_id: {
+            'fastq1': '/containerargs/109',
+            'fastq2': '/containerargs/110'}}
 
     folder_watcher = kive_watcher.add_folder(base_calls)
-    folder_watcher.batch = dict(url='/batches/101')
-    folder_watcher.add_run(dict(id=120), PipelineType.FILTER_QUALITY)
+    folder_watcher.batch = {'url': '/batches/101'}
+    folder_watcher.add_run({'id': 120}, PipelineType.FILTER_QUALITY)
     mock_session = mock_open_kive.return_value
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(id=120, state='C'),  # refresh run state
-        [dict(dataset='/datasets/121/',
-              argument_name='bad_cycles_csv')]]  # run datasets
-    mock_session.get.return_value.json.side_effect = [dict(id=121, url='/datasets/121')]
+        {'id': 120, 'state': 'C'},  # refresh run state
+        [{'dataset': '/datasets/121/',
+              'argument_name': 'bad_cycles_csv'}]]  # run datasets
+    mock_session.get.return_value.json.side_effect = [{'id': 121, 'url': '/datasets/121'}]
     mock_session.endpoints.datasets.post.side_effect = [
-        dict(url='/datasets/122', id=122),
-        dict(url='/datasets/123', id=123),
-        dict(url='/datasets/124', id=124),
-        dict(url='/datasets/125', id=125)]
+        {'url': '/datasets/122', 'id': 122},
+        {'url': '/datasets/123', 'id': 123},
+        {'url': '/datasets/124', 'id': 124},
+        {'url': '/datasets/125', 'id': 125}]
 
     kive_watcher.add_sample_group(
         base_calls=base_calls,
@@ -2665,42 +2665,42 @@ def test_launch_mixed_hcv_run(raw_data_with_hcv_pair, mock_open_kive, pipelines_
 
     kive_watcher.poll_runs()
 
-    assert [call(json=dict(app='/containerapps/104',
-                           datasets=[dict(argument='/containerargs/109',
-                                          dataset='/datasets/122'),
-                                     dict(argument='/containerargs/110',
-                                          dataset='/datasets/123')],
-                           name='Mixed HCV on 2130A-HCV_S15',
-                           batch='/batches/101',
-                           groups_allowed=['Everyone'])),
-            call(json=dict(app='/containerapps/104',
-                           datasets=[dict(argument='/containerargs/109',
-                                          dataset='/datasets/124'),
-                                     dict(argument='/containerargs/110',
-                                          dataset='/datasets/125')],
-                           name='Mixed HCV on 2130AMIDI-MidHCV_S16',
-                           batch='/batches/101',
-                           groups_allowed=['Everyone'])),
-            call(json=dict(app='/containerapps/103',
-                           datasets=[dict(argument='/containerargs/106',
-                                          dataset='/datasets/122'),
-                                     dict(argument='/containerargs/107',
-                                          dataset='/datasets/123'),
-                                     dict(argument='/containerargs/108',
-                                          dataset='/datasets/121')],
-                           name='MiCall main on 2130A-HCV_S15',
-                           batch='/batches/101',
-                           groups_allowed=['Everyone'])),
-            call(json=dict(app='/containerapps/103',
-                           datasets=[dict(argument='/containerargs/106',
-                                          dataset='/datasets/124'),
-                                     dict(argument='/containerargs/107',
-                                          dataset='/datasets/125'),
-                                     dict(argument='/containerargs/108',
-                                          dataset='/datasets/121')],
-                           name='MiCall main on 2130AMIDI-MidHCV_S16',
-                           batch='/batches/101',
-                           groups_allowed=['Everyone']))
+    assert [call(json={'app': '/containerapps/104',
+                           'datasets': [{'argument': '/containerargs/109',
+                                          'dataset': '/datasets/122'},
+                                     {'argument': '/containerargs/110',
+                                          'dataset': '/datasets/123'}],
+                           'name': 'Mixed HCV on 2130A-HCV_S15',
+                           'batch': '/batches/101',
+                           'groups_allowed': ['Everyone']}),
+            call(json={'app': '/containerapps/104',
+                           'datasets': [{'argument': '/containerargs/109',
+                                          'dataset': '/datasets/124'},
+                                     {'argument': '/containerargs/110',
+                                          'dataset': '/datasets/125'}],
+                           'name': 'Mixed HCV on 2130AMIDI-MidHCV_S16',
+                           'batch': '/batches/101',
+                           'groups_allowed': ['Everyone']}),
+            call(json={'app': '/containerapps/103',
+                           'datasets': [{'argument': '/containerargs/106',
+                                          'dataset': '/datasets/122'},
+                                     {'argument': '/containerargs/107',
+                                          'dataset': '/datasets/123'},
+                                     {'argument': '/containerargs/108',
+                                          'dataset': '/datasets/121'}],
+                           'name': 'MiCall main on 2130A-HCV_S15',
+                           'batch': '/batches/101',
+                           'groups_allowed': ['Everyone']}),
+            call(json={'app': '/containerapps/103',
+                           'datasets': [{'argument': '/containerargs/106',
+                                          'dataset': '/datasets/124'},
+                                     {'argument': '/containerargs/107',
+                                          'dataset': '/datasets/125'},
+                                     {'argument': '/containerargs/108',
+                                          'dataset': '/datasets/121'}],
+                           'name': 'MiCall main on 2130AMIDI-MidHCV_S16',
+                           'batch': '/batches/101',
+                           'groups_allowed': ['Everyone']})
             ] == mock_session.endpoints.containerruns.post.call_args_list
 
 
@@ -2773,7 +2773,7 @@ def test_full_with_two_runs(raw_data_with_two_runs, mock_open_kive, pipelines_co
 
 
 def test_fetch_run_status_incomplete(mock_open_kive, pipelines_config):
-    mock_run = dict(id=123)
+    mock_run = {'id': 123}
 
     kive_watcher = KiveWatcher(pipelines_config)
 
@@ -2793,9 +2793,9 @@ def test_fetch_run_status_filter_quality(raw_data_with_two_runs,
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     folder_watcher = FolderWatcher(base_calls, None)
     sample_watcher = None
-    mock_run = dict(id=123)
+    mock_run = {'id': 123}
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(state='C')]
+        {'state': 'C'}]
 
     kive_watcher = KiveWatcher(pipelines_config)
 
@@ -2818,16 +2818,16 @@ def test_fetch_run_status_main(raw_data_with_two_runs,
                     ('2000A-V3LOOP_S2_L001_R1_001.fastq.gz',
                      None),
                     ('V3LOOP', None)))
-    mock_run = dict(id=123)
+    mock_run = {'id': 123}
     sample_watcher.runs[PipelineType.MAIN] = mock_run
-    expected_datasets = [dict(argument_name='insertions_csv',
-                              argument_type='O',
-                              dataset='/datasets/110/'),
-                         dict(argument_name='nuc_csv',
-                              argument_type='O',
-                              dataset='/datasets/111/')]
+    expected_datasets = [{'argument_name': 'insertions_csv',
+                              'argument_type': 'O',
+                              'dataset': '/datasets/110/'},
+                         {'argument_name': 'nuc_csv',
+                              'argument_type': 'O',
+                              'dataset': '/datasets/111/'}]
     mock_open_kive.return_value.endpoints.containerruns.get.side_effect = [
-        dict(state='C'),  # run state refresh
+        {'state': 'C'},  # run state refresh
         expected_datasets]  # run datasets
 
     kive_watcher = KiveWatcher(pipelines_config)
@@ -2852,20 +2852,20 @@ def test_fetch_run_status_main_and_resistance(raw_data_with_two_runs,
                     ('2000A-V3LOOP_S2_L001_R1_001.fastq.gz',
                      None),
                     ('V3LOOP', None)))
-    main_run = dict(id=123)
-    resistance_run = dict(id=124)
+    main_run = {'id': 123}
+    resistance_run = {'id': 124}
     sample_watcher.runs[PipelineType.MAIN] = main_run
     sample_watcher.runs[PipelineType.RESISTANCE] = resistance_run
-    main_datasets = [dict(argument_name='nuc_csv',
-                          argument_type='O',
-                          dataset='/datasets/110/')]
-    resistance_datasets = [dict(argument_name='resistance_csv',
-                                argument_type='O',
-                                dataset='/datasets/112/')]
+    main_datasets = [{'argument_name': 'nuc_csv',
+                          'argument_type': 'O',
+                          'dataset': '/datasets/110/'}]
+    resistance_datasets = [{'argument_name': 'resistance_csv',
+                                'argument_type': 'O',
+                                'dataset': '/datasets/112/'}]
     mock_open_kive.return_value.endpoints.containerruns.get.side_effect = [
-        dict(state='C'),  # main run refresh
+        {'state': 'C'},  # main run refresh
         main_datasets,  # main run datasets
-        dict(state='C'),  # resistance run refresh
+        {'state': 'C'},  # resistance run refresh
         resistance_datasets]  # resistance run datasets
 
     kive_watcher = KiveWatcher(pipelines_config)
@@ -2898,20 +2898,20 @@ def test_fetch_run_status_main_and_midi(raw_data_with_hcv_pair,
                     ('2130A-HCV_S15_L001_R1_001.fastq.gz',
                      '2130AMIDI-MidHCV_S16_L001_R1_001.fastq.gz'),
                     ('HCV', 'MidHCV')))
-    main_run = dict(id=123)
-    midi_run = dict(id=124)
+    main_run = {'id': 123}
+    midi_run = {'id': 124}
     sample_watcher.runs[PipelineType.MAIN] = main_run
     sample_watcher.runs[PipelineType.MIDI] = midi_run
-    main_datasets = [dict(argument_name='nuc_csv',
-                          argument_type='O',
-                          dataset='/datasets/110/')]
-    midi_datasets = [dict(argument_name='nuc_csv',
-                          argument_type='O',
-                          dataset='/datasets/111/')]
+    main_datasets = [{'argument_name': 'nuc_csv',
+                          'argument_type': 'O',
+                          'dataset': '/datasets/110/'}]
+    midi_datasets = [{'argument_name': 'nuc_csv',
+                          'argument_type': 'O',
+                          'dataset': '/datasets/111/'}]
     mock_open_kive.return_value.endpoints.containerruns.get.side_effect = [
-        dict(state='C'),  # main run refresh
+        {'state': 'C'},  # main run refresh
         main_datasets,  # main outputs
-        dict(state='C'),  # midi run refresh
+        {'state': 'C'},  # midi run refresh
         midi_datasets]  # midi outputs
 
     kive_watcher = KiveWatcher(pipelines_config)
@@ -2937,10 +2937,10 @@ def test_fetch_run_status_session_expired(raw_data_with_two_runs,
     mock_session = mock_open_kive.return_value
     base_calls = (raw_data_with_two_runs /
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
-    mock_run = dict(id=123)
+    mock_run = {'id': 123}
     mock_session.endpoints.containerruns.get.side_effect = [
         KiveClientException('expired'),  # Session expired
-        dict(state='C'),  # run state refresh
+        {'state': 'C'},  # run state refresh
         []]  # run outputs
 
     kive_watcher = KiveWatcher(pipelines_config)
@@ -2972,9 +2972,9 @@ def test_fetch_run_status_user_cancelled(raw_data_with_two_runs,
                     ('2000A-V3LOOP_S2_L001_R1_001.fastq.gz', None),
                     ('V3LOOP', None)))
     mock_session = kive_watcher.session
-    original_run = dict(id=123)
+    original_run = {'id': 123}
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(state='X')]
+        {'state': 'X'}]
     folder_watcher, = kive_watcher.folder_watchers.values()
     sample_watcher, = folder_watcher.sample_watchers
 
@@ -3005,28 +3005,28 @@ def test_folder_completed_triggers_collation(raw_data_with_two_samples, mock_ope
                                  ('2120A-PR_S14_L001_R1_001.fastq.gz', None),
                                  ('V3LOOP', None)))
     kive_watcher.finish_folder(base_calls)
-    folder_watcher.add_run(dict(id=150),
+    folder_watcher.add_run({'id': 150},
                            PipelineType.MAIN,
                            sample2_watcher,
                            is_complete=True)
-    folder_watcher.add_run(dict(id=151),
+    folder_watcher.add_run({'id': 151},
                            PipelineType.RESISTANCE,
                            sample1_watcher)
-    folder_watcher.add_run(dict(id=152),
+    folder_watcher.add_run({'id': 152},
                            PipelineType.RESISTANCE,
                            sample2_watcher)
     kive_watcher.session.endpoints.containerruns.get.side_effect = [
-        dict(id=151, state='C'),  # refresh run state for 2110
-        [dict(dataset='/datasets/161/',
-              argument_type='O',
-              argument_name='resistance_csv')],  # run datasets
-        dict(id=152, state='C'),  # refresh run state for 2120
-        [dict(dataset='/datasets/162/',
-              argument_type='O',
-              argument_name='resistance_csv')]]  # run datasets
+        {'id': 151, 'state': 'C'},  # refresh run state for 2110
+        [{'dataset': '/datasets/161/',
+              'argument_type': 'O',
+              'argument_name': 'resistance_csv'}],  # run datasets
+        {'id': 152, 'state': 'C'},  # refresh run state for 2120
+        [{'dataset': '/datasets/162/',
+              'argument_type': 'O',
+              'argument_name': 'resistance_csv'}]]  # run datasets
 
     with patch.object(kive_watcher, 'run_collation_pipeline',
-                      return_value=dict(id='702', state='N')) as mock_collate:
+                      return_value={'id': '702', 'state': 'N'}) as mock_collate:
         kive_watcher.poll_runs()
 
     mock_collate.assert_called_once()
@@ -3050,25 +3050,25 @@ def test_folder_not_finished(raw_data_with_two_samples, mock_open_kive, default_
                                  ('2120A-PR_S14_L001_R1_001.fastq.gz', None),
                                  ('PR', None)))
     # Did not call kive_watcher.finish_folder(), more samples could be coming.
-    folder_watcher.add_run(dict(id=150),
+    folder_watcher.add_run({'id': 150},
                            PipelineType.MAIN,
                            sample2_watcher,
                            is_complete=True)
-    folder_watcher.add_run(dict(id=151),
+    folder_watcher.add_run({'id': 151},
                            PipelineType.RESISTANCE,
                            sample1_watcher)
-    folder_watcher.add_run(dict(id=152),
+    folder_watcher.add_run({'id': 152},
                            PipelineType.RESISTANCE,
                            sample2_watcher)
     kive_watcher.session.endpoints.containerruns.get.side_effect = [
-        dict(id=151, state='C'),  # refresh run state for 2110
-        [dict(dataset='/datasets/161/',
-              argument_type='O',
-              argument_name='resistance_csv')],  # run datasets
-        dict(id=152, state='C'),  # refresh run state for 2120
-        [dict(dataset='/datasets/162/',
-              argument_type='O',
-              argument_name='resistance_csv')]]  # run datasets
+        {'id': 151, 'state': 'C'},  # refresh run state for 2110
+        [{'dataset': '/datasets/161/',
+              'argument_type': 'O',
+              'argument_name': 'resistance_csv'}],  # run datasets
+        {'id': 152, 'state': 'C'},  # refresh run state for 2120
+        [{'dataset': '/datasets/162/',
+              'argument_type': 'O',
+              'argument_name': 'resistance_csv'}]]  # run datasets
     results_path = base_calls / "../../../Results/version_0-dev"
     expected_resistance_path = results_path / "resistance.csv"
 
@@ -3096,16 +3096,16 @@ def test_folder_not_finished_before_new_start(raw_data_with_two_runs,
 
     # Did not call kive_watcher.finish_folder(base_calls1), more samples could be coming.
     folder_watcher2 = kive_watcher.add_folder(base_calls2)
-    folder_watcher2.batch = dict(url='/batches/171/')
+    folder_watcher2.batch = {'url': '/batches/171/'}
     kive_watcher.add_sample_group(
         base_calls=base_calls2,
         sample_group=SampleGroup('2010A',
                                  ('2010A-V3LOOP_S3_L001_R1_001.fastq.gz', None),
                                  ('V3LOOP', None)))
-    folder_watcher1.add_run(dict(id=151),
+    folder_watcher1.add_run({'id': 151},
                             PipelineType.RESISTANCE,
                             sample1_watcher)
-    folder_watcher2.quality_dataset = dict(url='/datasets/127/', id=127)
+    folder_watcher2.quality_dataset = {'url': '/datasets/127/', 'id': 127}
     results_path = base_calls1 / "../../../Results/version_0-dev"
     expected_resistance_path = results_path / "resistance.csv"
 
@@ -3119,8 +3119,8 @@ def test_folder_failed_quality(raw_data_with_two_samples, mock_open_kive, defaul
     base_calls = (raw_data_with_two_samples /
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     kive_watcher = create_kive_watcher_with_filter_run(default_config, base_calls)
-    mock_session.endpoints.containerruns.get.side_effect = [dict(id=110,
-                                                                 state='F')]
+    mock_session.endpoints.containerruns.get.side_effect = [{'id': 110,
+                                                                 'state': 'F'}]
 
     kive_watcher.finish_folder(base_calls)
     run_path = base_calls / "../../.."
@@ -3144,8 +3144,8 @@ def test_folder_failed_quality_incomplete(raw_data_with_two_samples,
     base_calls = (raw_data_with_two_samples /
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     kive_watcher = create_kive_watcher_with_filter_run(default_config, base_calls)
-    mock_session.endpoints.containerruns.get.side_effect = [dict(id=110,
-                                                                 state='F')]
+    mock_session.endpoints.containerruns.get.side_effect = [{'id': 110,
+                                                                 'state': 'F'}]
 
     kive_watcher.add_sample_group(
         base_calls=base_calls,
@@ -3184,19 +3184,19 @@ def test_folder_failed_sample(raw_data_with_two_samples, mock_open_kive, default
                                  ('2120A-PR_S14_L001_R1_001.fastq.gz', None),
                                  ('PR', None)))
     kive_watcher.finish_folder(base_calls)
-    folder_watcher.add_run(dict(id=151),
+    folder_watcher.add_run({'id': 151},
                            PipelineType.MAIN,
                            sample2_watcher,
                            is_complete=True)
-    folder_watcher.add_run(dict(id=152),
+    folder_watcher.add_run({'id': 152},
                            PipelineType.RESISTANCE,
                            sample2_watcher)
     mock_session.endpoints.containerruns.get.side_effect = [
-        dict(state='F', id=107),  # main run for 2110 fails
-        dict(state='C', id=152),  # resistance run for 2120 complete
-        [dict(argument_name='resistance_csv',
-              argument_type='O',
-              dataset='/datasets/167/')]]  # outputs for resistance run
+        {'state': 'F', 'id': 107},  # main run for 2110 fails
+        {'state': 'C', 'id': 152},  # resistance run for 2120 complete
+        [{'argument_name': 'resistance_csv',
+              'argument_type': 'O',
+              'dataset': '/datasets/167/'}]]  # outputs for resistance run
     run_path = base_calls / "../../.."
     results_path = run_path / "Results/version_0-dev"
     expected_done_path = results_path / "doneprocessing"
@@ -3221,8 +3221,8 @@ def test_folder_collation_failed_does_not_mark_done_all_processing(raw_data_with
     folder_watcher.active_pipeline_groups.add(PipelineType.MAIN)
     kive_watcher.loaded_folders.add(base_calls)
     collation_key = (base_calls, PipelineType.MAIN)
-    kive_watcher.collation_runs[collation_key] = dict(id='702', state='N')
-    mock_session.endpoints.containerruns.get.return_value = dict(id='702', state='F')
+    kive_watcher.collation_runs[collation_key] = {'id': '702', 'state': 'N'}
+    mock_session.endpoints.containerruns.get.return_value = {'id': '702', 'state': 'F'}
 
     run_path = base_calls / '../../..'
     expected_done_all_path = run_path / 'Results/version_0-dev/done_all_processing'
@@ -3344,8 +3344,8 @@ def test_launch_main_good_pipeline_id(mock_open_kive, default_config):
     kive_watcher.app_urls = {
         default_config.micall_filter_quality_pipeline_id: '/containerapps/102'}
     kive_watcher.app_args = {
-        default_config.micall_filter_quality_pipeline_id: dict(
-            quality_csv='/containerargs/103')}
+        default_config.micall_filter_quality_pipeline_id: {
+            'quality_csv': '/containerargs/103'}}
 
     inputs = {'quality_csv': {'url': '/datasets/104', 'id': 104}}
     run_batch = {'url': '/batches/101'}
@@ -3360,8 +3360,8 @@ def test_launch_main_bad_pipeline_id(mock_open_kive, default_config):
     kive_watcher.app_urls = {
         default_config.micall_filter_quality_pipeline_id: '/containerapps/102'}
     kive_watcher.app_args = {
-        default_config.micall_filter_quality_pipeline_id: dict(
-            quality_csv='/containerargs/103')}
+        default_config.micall_filter_quality_pipeline_id: {
+            'quality_csv': '/containerargs/103'}}
 
     inputs = {'quality_csv': {'bad_argument': 777, 'id': 104}}
     run_batch = {'url': '/batches/101'}
@@ -3579,7 +3579,7 @@ def test_run_collation_pipeline_submits_multiple_optional_inputs(raw_data_with_t
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     kive_watcher = KiveWatcher(default_config)
     folder_watcher = kive_watcher.add_folder(base_calls)
-    folder_watcher.batch = dict(url='/batches/701')
+    folder_watcher.batch = {'url': '/batches/701'}
 
     kive_watcher.add_sample_group(
         base_calls,
@@ -3592,12 +3592,12 @@ def test_run_collation_pipeline_submits_multiple_optional_inputs(raw_data_with_t
                     ('2110A-V3LOOP_S13_L001_R1_001.fastq.gz', None),
                     ('V3LOOP', None)))
 
-    sample1_run = dict(id='801', datasets=[dict(argument_type='O',
-                                             argument_name='cascade_csv',
-                                             dataset='/datasets/710/')])
-    sample2_run = dict(id='802', datasets=[dict(argument_type='O',
-                                             argument_name='cascade_csv',
-                                             dataset='/datasets/711/')])
+    sample1_run = {'id': '801', 'datasets': [{'argument_type': 'O',
+                                             'argument_name': 'cascade_csv',
+                                             'dataset': '/datasets/710/'}]}
+    sample2_run = {'id': '802', 'datasets': [{'argument_type': 'O',
+                                             'argument_name': 'cascade_csv',
+                                             'dataset': '/datasets/711/'}]}
     folder_watcher.add_run(sample1_run,
                            PipelineType.MAIN,
                            folder_watcher.sample_watchers[0],
@@ -3608,27 +3608,118 @@ def test_run_collation_pipeline_submits_multiple_optional_inputs(raw_data_with_t
                            is_complete=True)
 
     kive_watcher.app_urls[default_config.micall_collation_pipeline_id] = '/containerapps/700'
-    kive_watcher.app_args[default_config.micall_collation_pipeline_id] = dict(
-        inputs='/containerargs/7001')
+    kive_watcher.app_args[default_config.micall_collation_pipeline_id] = {
+        'inputs': '/containerargs/7001'}
+    kive_watcher.app_argument_lists[700] = [
+        {'name': 'inputs', 'type': 'I', 'position': None, 'allow_multiple': True},
+        {'name': 'output', 'type': 'O', 'position': 1, 'allow_multiple': False},
+    ]
 
     mock_session = kive_watcher.session
     mock_session.endpoints.containerruns.filter.return_value = []
-    mock_session.endpoints.containerruns.post.return_value = dict(id='702', state='N')
-    mock_session.get.side_effect = [
-        Mock(json=Mock(return_value=dict(url='/datasets/710/', id='710'))),
-        Mock(json=Mock(return_value=dict(url='/datasets/711/', id='711'))),
-    ]
-
-    with patch.object(kive_watcher,
-                      'find_or_upload_dataset',
-                      side_effect=[dict(url='/datasets/799/', id='799')]):
+    mock_session.endpoints.containerruns.post.return_value = {'id': '702', 'state': 'N'}
+    with patch.object(kive_watcher, 'find_or_upload_dataset',
+                      return_value={'url': '/datasets/799/', 'id': '799'}) as upload_manifest:
         run = kive_watcher.run_collation_pipeline(folder_watcher, PipelineType.MAIN)
 
+    assert upload_manifest.call_args.args[0].getvalue() == (
+        b'index,sample,output_name\n'
+        b'0,2110A-V3LOOP_S13,cascade_csv\n'
+        b'1,2120A-PR_S14,cascade_csv\n')
+    mock_session.get.assert_not_called()
     assert run is not None
     mock_session.endpoints.containerruns.post.assert_called_once()
     submitted_datasets = mock_session.endpoints.containerruns.post.call_args.kwargs['json']['datasets']
     assert submitted_datasets == [
-        dict(argument='/containerargs/7001', dataset='/datasets/710/'),
-        dict(argument='/containerargs/7001', dataset='/datasets/711/'),
-        dict(argument='/containerargs/7001', dataset='/datasets/799/'),
+        {'argument': '/containerargs/7001', 'dataset': '/datasets/711/', 'multi_position': 1},
+        {'argument': '/containerargs/7001', 'dataset': '/datasets/710/', 'multi_position': 2},
+        {'argument': '/containerargs/7001', 'dataset': '/datasets/799/', 'multi_position': 3},
     ]
+
+
+@pytest.mark.parametrize('matching', [True, False])
+def test_reuse_collation_requires_exact_order_and_multiplicity(mock_open_kive, default_config, matching):
+    watcher = KiveWatcher(default_config)
+    watcher.app_urls[700] = '/apps/700/'
+    watcher.app_args[700] = {'inputs': '/args/1/'}
+    session = mock_open_kive.return_value
+    candidate = {'id': 42, 'state': 'R', 'name': 'collate', 'groups_allowed': ['Everyone']}
+    session.endpoints.containerruns.filter.return_value = [candidate]
+    values = ['/datasets/2/', '/datasets/3/', '/datasets/2/', '/datasets/4/']
+    observed = values if matching else [values[1], values[0], *values[2:]]
+    session.endpoints.containerruns.get.return_value = [
+        {'argument_type': 'I', 'argument': '/args/1/', 'dataset': url, 'multi_position': i}
+        for i, url in enumerate(observed, 1)]
+    session.endpoints.containerruns.post.return_value = {'id': 43, 'state': 'N'}
+    inputs = {'inputs': [{'id': url.split('/')[-2], 'url': url} for url in values]}
+    result = watcher.find_or_launch_run(700, inputs, 'collate', {'url': '/batches/1/'})
+    session.endpoints.containerruns.filter.assert_called_once_with(
+        'name', 'collate', 'app_id', 700, 'states', 'NLRSC')
+    if matching:
+        assert result == candidate
+        session.endpoints.containerruns.post.assert_not_called()
+    else:
+        assert result['id'] == 43
+        assert session.endpoints.containerruns.post.call_args.kwargs['json']['datasets'] == [
+            {'argument': '/args/1/', 'dataset': url, 'multi_position': i}
+            for i, url in enumerate(values, 1)]
+
+
+@pytest.mark.parametrize('group, directory', [
+    (PipelineType.MAIN, ''),
+    (PipelineType.DENOVO_MAIN, 'denovo'),
+    (PipelineType.MIXED_HCV_MAIN, 'mixed_hcv'),
+    (PipelineType.PROVIRAL, 'proviral'),
+])
+def test_collation_poll_publishes_results_and_completion(raw_data_with_two_samples, mock_open_kive,
+                                                        default_config, group, directory):
+    from io import BytesIO
+    import tarfile
+    base_calls = raw_data_with_two_samples / 'MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls'
+    watcher = KiveWatcher(default_config)
+    folder = watcher.add_folder(base_calls)
+    watcher.loaded_folders.add(base_calls)
+    folder.active_pipeline_groups.add(group)
+    watcher.collation_runs[(base_calls, group)] = {'id': 702, 'state': 'N'}
+    session = mock_open_kive.return_value
+    session.endpoints.containerruns.get.side_effect = [
+        {'id': 702, 'state': 'S'}, {'id': 702, 'state': 'C'},
+        [{'argument_type': 'O', 'argument_name': 'output', 'dataset': '/datasets/800/'}]]
+    payload = BytesIO()
+    contents = b'sample,x\nA,1\n'
+    with tarfile.open(fileobj=payload, mode='w') as archive:
+        info = tarfile.TarInfo('cascade.csv')
+        info.size = len(contents)
+        archive.addfile(info, BytesIO(contents))
+    session.download_file.side_effect = lambda f, url: f.write(payload.getvalue())
+    results = watcher.get_results_path(folder)
+    target = results / directory
+    watcher.check_completed_folders()
+    assert not (target / 'doneprocessing').exists()
+    assert not watcher.is_idle()
+    watcher.check_completed_folders()
+    assert (target / 'cascade.csv').read_bytes() == contents
+    assert (target / 'doneprocessing').exists()
+    assert (results / 'done_all_processing').exists()
+    assert watcher.is_idle()
+    assert not list(target.glob('.collation-*'))
+
+
+def test_collation_archive_cannot_create_completion_marker(raw_data_with_two_samples, mock_open_kive,
+                                                           default_config):
+    from io import BytesIO
+    import tarfile
+    base_calls = raw_data_with_two_samples / 'MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls'
+    watcher = KiveWatcher(default_config)
+    folder = watcher.add_folder(base_calls)
+    session = mock_open_kive.return_value
+    session.endpoints.containerruns.get.side_effect = [
+        {'id': 702, 'state': 'C'},
+        [{'argument_type': 'O', 'argument_name': 'output', 'dataset': '/datasets/800/'}]]
+    payload = BytesIO()
+    with tarfile.open(fileobj=payload, mode='w') as archive:
+        archive.addfile(tarfile.TarInfo('doneprocessing'), BytesIO())
+    session.download_file.side_effect = lambda f, url: f.write(payload.getvalue())
+    with pytest.raises(ValueError, match='Unexpected collation archive member'):
+        watcher.poll_collation_run(folder, PipelineType.MAIN, {'id': 702, 'state': 'C'})
+    assert not (watcher.get_results_path(folder) / 'doneprocessing').exists()

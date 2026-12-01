@@ -1,3 +1,4 @@
+#! /usr/bin/env python3
 # Script to update QAI with information from the
 # conseq.csv files produced by the MiSeq pipeline.
 # To execute as a script, run python -m micall.monitor.update_qai
@@ -80,7 +81,7 @@ def retry_operation(operation, operation_name: str):
 
             elapsed = datetime.now() - start_time
             if elapsed >= MAXIMUM_RETRY_TIME:
-                logger.error(f'{operation_name} failed after {elapsed} of retrying', exc_info=True)
+                logger.error(f'{operation_name} failed after {elapsed} of retrying', exc_info=True)  # noqa: G201
                 break
 
             logger.warning(f'{operation_name} failed (attempt {attempt_count})', exc_info=True)
@@ -302,10 +303,10 @@ def build_review_decisions(coverage_file: TextIO, collated_counts_file: TextIO, 
     else:
         raise RuntimeError('Sample sheet "DataSplit" section is not iterable')
 
-    project_region_map = dict([((entry['project_name'],
-                                 entry['coordinate_region_name']), entry['id'])
-                               for entry in project_regions])
-    region_map = dict([(entry['name'], entry['id']) for entry in regions])
+    project_region_map = {(entry['project_name'],
+                                 entry['coordinate_region_name']): entry['id']
+                               for entry in project_regions}
+    region_map = {entry['name']: entry['id'] for entry in regions}
     # noinspection PyTypeChecker
     sample_tags = dict(map(itemgetter('filename', 'tags'), data_split))
     # noinspection PyTypeChecker
@@ -357,7 +358,7 @@ def build_review_decisions(coverage_file: TextIO, collated_counts_file: TextIO, 
             score = read_int(coverage, 'on.score')
         else:
             score = read_int(coverage, 'off.score')
-            sequencing = project_map[sorted(project_map.keys())[0]]
+            sequencing = project_map[sorted(project_map.keys())[0]]  # noqa: FURB192
         project_region_id = project_region_map[(coverage['project'],
                                                 coverage['region'])]
         raw_count = counts_map[tags]
@@ -389,7 +390,7 @@ def build_review_decisions(coverage_file: TextIO, collated_counts_file: TextIO, 
         project_map = sequencing_map.get(tags)
         if project_map is None:
             raise KeyError("No sequencing found with tags '%s'." % tags)
-        first_project = sorted(project_map.keys())[0]
+        first_project = sorted(project_map.keys())[0]  # noqa: FURB192
         sequencing = project_map[first_project]
         decision_key = sample_name
         decisions[decision_key] = {
@@ -469,7 +470,7 @@ def upload_proviral_csv(session: Session, run_id: str, csv_path: str, endpoint: 
         for row in reader:
             row['lab_miseq_run_id'] = run_id
             response = retry_operation(
-                lambda: session.post_json(endpoint, row),
+                lambda: session.post_json(endpoint, row),  # noqa: B023
                 f"Posting proviral data to {endpoint}"
             )
             responses.append(response)
@@ -556,7 +557,7 @@ def process_folder(item: Tuple[Path, PipelineType], qai_server: str, qai_user: s
     if experiment_name is None:
         raise RuntimeError("Sample sheet is missing 'Experiment Name' field.")
     if not isinstance(experiment_name, str):
-        raise RuntimeError("'Experiment Name' field is not a string.")
+        raise RuntimeError("'Experiment Name' field is not a string.")  # noqa: TRY004
 
     with qai_helper.Session() as session:
         retry_qai_login(session, qai_server, qai_user, qai_password, f"{result_folder}")
@@ -657,7 +658,7 @@ def upload_loop(qai_server: str, qai_user: str, qai_password: str, pipeline_vers
                 coverage_scores = results_path / 'coverage_scores.csv'
 
                 def check_coverage_file():
-                    return coverage_scores.exists()
+                    return coverage_scores.exists()  # noqa: B023
 
                 has_coverage_file = retry_operation(
                     check_coverage_file,
@@ -671,14 +672,14 @@ def upload_loop(qai_server: str, qai_user: str, qai_password: str, pipeline_vers
                                        pipeline_version)
                         status = 'succeeded'
                     except Exception:
-                        logger.error("QAI upload failed for %s", results_path, exc_info=True)
+                        logger.error("QAI upload failed for %s", results_path, exc_info=True)  # noqa: G201
                         status = 'failed'
                 else:
                     logger.debug("Skipping QAI upload for %s (coverage_scores.csv missing)", results_path)
                     status = 'skipped'
 
                 def write_done_flag():
-                    disk_operations.write_text(done_qai_flag, status)
+                    disk_operations.write_text(done_qai_flag, status)  # noqa: B023
 
                 retry_operation(write_done_flag, f"Writing done_qai_upload flag for {results_path}")
 
@@ -699,7 +700,7 @@ def upload_loop(qai_server: str, qai_user: str, qai_password: str, pipeline_vers
 
             elapsed = datetime.now() - start_time
             if elapsed >= MAXIMUM_RETRY_TIME:
-                logger.error(
+                logger.error(  # noqa: G201
                     'upload_loop failed after %s of retrying; giving up.',
                     elapsed,
                     exc_info=True,
@@ -719,7 +720,7 @@ def main() -> None:
     elif args.debug:
         logger.setLevel(logging.DEBUG)
     else:
-        logger.setLevel(logging.WARN)
+        logger.setLevel(logging.WARN)  # noqa: LOG009
 
     logging.basicConfig(level=logger.level)
 

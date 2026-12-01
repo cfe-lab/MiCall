@@ -1,6 +1,6 @@
 from enum import Enum
 from pathlib import Path
-from typing import List, Literal, Optional, Mapping, Sequence, Protocol, TypeAlias, TypedDict, Iterator
+from typing import List, Literal, Optional, Mapping, Sequence, Protocol, TypeAlias, TypedDict, Iterator, NotRequired
 
 ALLOWED_GROUPS: Sequence[str] = ['Everyone']
 # noinspection PyArgumentList
@@ -48,10 +48,14 @@ class Item(TypedDict, total=False):
     groups_allowed: Sequence[str]
 
 
-class RunDataset(TypedDict):
+class DatasetReference(TypedDict):
+    """Dataset URL sufficient for a multi-valued input binding."""
+    url: str
+
+
+class RunDataset(DatasetReference):
     """Type for individual dataset entries in a run's dataset list."""
     id: str
-    url: str
     argument_name: str
     argument_type: str
     dataset: str
@@ -64,9 +68,10 @@ class RunCreationDataset(TypedDict):
     """Type for dataset entries when creating a new run."""
     argument: str
     dataset: str
+    multi_position: NotRequired[int]
 
 
-State: TypeAlias = Literal["C", "F", "X", "R", "N", "L"]
+State: TypeAlias = Literal["C", "F", "X", "R", "N", "L", "S"]
 
 
 class Run(TypedDict):

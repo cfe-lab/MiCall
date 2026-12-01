@@ -180,7 +180,18 @@ MICALL_RAW_DATA=/data/raw
 MICALL_MAIN_PIPELINE_ID=100
 MICALL_FILTER_QUALITY_PIPELINE_ID=101
 MICALL_RESISTANCE_PIPELINE_ID=102
+MICALL_COLLATION_PIPELINE_ID=103
 ```
+
+Server-side collation requires Kive 0.17.2 or a compatible later version.
+Set `MICALL_COLLATION_PIPELINE_ID` (or `--micall_collation_pipeline_id`) to
+the collation app ID from the same MiCall container release as your sample
+pipelines. The app must declare `KIVE_INPUTS --inputs*` and
+`KIVE_OUTPUTS output`. The watcher sends existing dataset references in
+order, followed by a metadata CSV, and downloads the resulting tar archive.
+It writes the normal completion markers only after the archive is published
+to the results directory. Before changing a production watcher, test the
+new app and a complete multi-sample run on a staging Kive server.
 
 Don't put the environment variables directly in the `.service` file, because
 its contents are visible to all users with `systemctl show micall_watcher`.
