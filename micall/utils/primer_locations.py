@@ -1,3 +1,4 @@
+#! /usr/bin/env python3
 from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter, OPTIONAL
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,7 +36,7 @@ def parse_args():
 
 
 def find_primer(seq: str, name: str, ref: str) -> PrimerLocation:
-    aref, aseq, score = align_nucs(ref, seq)
+    aref, aseq, _score = align_nucs(ref, seq)
     ltrimmed = aseq.lstrip('-')
     start_index = len(aseq) - len(ltrimmed)
     rtrimmed = ltrimmed.rstrip('-')

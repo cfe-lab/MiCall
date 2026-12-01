@@ -22,10 +22,11 @@ from micall.utils.driver_utils import makedirs
 from micall.utils.fasta_to_csv import fasta_to_csv
 from micall.utils.csv_to_fasta import csv_to_fasta, NoContigsInCSV
 from micall.utils.referencefull_contig_stitcher import referencefull_contig_stitcher
+from micall.utils.stitched_read_counts import project_stitched_counts
 import micall.utils.referenceless_contig_stitcher as referenceless
 from micall.utils.cat import cat as concatenate_files
 from micall.utils.work_dir import WorkDir
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ def open_files(**files):
             else:
                 file = file_info[0]
                 mode = file_info[1]
-                files_opened[name] = open(file, mode)
+                files_opened[name] = open(file, mode)  # noqa: SIM115
             # Could add support for open file handles in the future by checking if file_info is an instance of TextIO
         yield files_opened
     finally:
@@ -66,7 +67,7 @@ def open_files(**files):
                     file.close()
                 except (IOError, OSError):
                     filenames.append(filename)
-                    pass
+                    pass  # noqa: PIE790
         if len(filenames) > 0:
             logger.error(f"The following files could not be closed: {filenames}")
             raise IOError
@@ -261,17 +262,36 @@ class Sample:
             return prepend_prefix_to_basename(prefix, path)
 
         logger.info('Running sam2aln on %s.', self)
+        depth_path = (self.paths.get('multimap_depth_csv')
+                      or os.path.join(self.get_scratch_path(),
+                                      'multimap_depth.csv'))
+        unique_aligned_path = (
+            self.paths.get('unique_aligned_fragments_csv')
+            or os.path.join(self.get_scratch_path(),
+                            'unique_aligned_fragments.csv'))
         with open(with_prefix(self.remap_csv)) as remap_csv, \
                 open(with_prefix(self.aligned_csv), 'w') as aligned_csv, \
                 open(with_prefix(self.conseq_ins_csv), 'w') as conseq_ins_csv, \
                 open(with_prefix(self.failed_csv), 'w') as failed_csv, \
-                open(with_prefix(self.clipping_csv), 'w') as clipping_csv:
+                open(with_prefix(self.clipping_csv), 'w') as clipping_csv, \
+                (open(with_prefix(depth_path), 'w')
+                 if use_denovo else nullcontext()) as depth_csv, \
+                (open(with_prefix(self.remap_conseq_csv))
+                 if use_denovo else nullcontext()) as depth_reference_csv, \
+                (open(with_prefix(unique_aligned_path), 'w')
+                 if use_denovo else nullcontext()) as unique_aligned_csv:
 
+            optional_depths = (
+                {'depth_csv': depth_csv,
+                 'depth_reference_csv': depth_reference_csv,
+                 'unique_aligned_csv': unique_aligned_csv}
+                if use_denovo else {})
             sam2aln(remap_csv,
                     aligned_csv,
                     conseq_ins_csv,
                     failed_csv,
-                    clipping_csv=clipping_csv)
+                    clipping_csv=clipping_csv,
+                    **optional_depths)
 
         logger.info('Running aln2counts on %s.', self)
         with open_files(aligned_csv=(with_prefix(self.aligned_csv), 'r'),
@@ -330,12 +350,12 @@ class Sample:
                        concordance_seed_csv=opened_files['concordance_seed_csv'])
 
         logger.info('Running coverage_plots on %s.', self)
-        os.makedirs(with_prefix(self.coverage_maps))
+        os.makedirs(with_prefix(self.coverage_maps), exist_ok=True)
         with open(with_prefix(self.amino_csv)) as amino_csv, \
              open(with_prefix(self.coverage_scores_csv), 'w') as coverage_scores_csv:
             coverage_plot(amino_csv,
                           coverage_scores_csv,
-                          coverage_maps_path=self.coverage_maps,
+                          coverage_maps_path=with_prefix(self.coverage_maps),
                           coverage_maps_prefix=self.name,
                           excluded_projects=excluded_projects)
 
@@ -361,11 +381,14 @@ class Sample:
         with open(self.g2p_summary_csv) as g2p_summary_csv, \
              open(with_prefix(self.remap_counts_csv)) as remap_counts_csv, \
              open(with_prefix(self.aligned_csv)) as aligned_csv, \
+             (open(with_prefix(unique_aligned_path))
+              if use_denovo else nullcontext()) as unique_aligned_csv, \
              open(with_prefix(self.cascade_csv), 'w') as cascade_csv:
             cascade_report = CascadeReport(cascade_csv)
             cascade_report.g2p_summary_csv = g2p_summary_csv
             cascade_report.remap_counts_csv = remap_counts_csv
             cascade_report.aligned_csv = aligned_csv
+            cascade_report.unique_aligned_csv = unique_aligned_csv
             cascade_report.generate()
 
     def load_sample_info(self) -> dict[str, str]:
@@ -494,11 +517,18 @@ class Sample:
                            debug_file_prefix=with_prefix(debug_file_prefix),
                            excluded_seeds=excluded_seeds)
 
-        # Referencefull stitcher uses the output of referenceless stitcher
-        with open(self.stitched_contigs_csv, 'r') as stitched_contigs_csv, \
-             open(with_prefix(self.remap_counts_csv)) as unstitched_counts_csv, \
+        # Referenceless stitching changes contig positions; remap counts
+        # must follow their original sequences, not their former CSV indexes.
+        with open(self.stitched_contigs_csv) as stitched_contigs_csv, \
+             open(self.unstitched_contigs_csv) as unstitched_contigs_csv, \
+             open(with_prefix(self.remap_counts_csv)) as unstitched_counts_csv:
+            stitched_row_counts = project_stitched_counts(
+                unstitched_contigs_csv, stitched_contigs_csv, unstitched_counts_csv)
+        with open(self.stitched_contigs_csv) as stitched_contigs_csv, \
              open(self.contigs_csv, 'w') as contigs_csv:
-            referencefull_contig_stitcher(stitched_contigs_csv, contigs_csv, self.stitcher_plot_svg, unstitched_counts_csv)
+            referencefull_contig_stitcher(
+                stitched_contigs_csv, contigs_csv, self.stitcher_plot_svg,
+                row_counts=stitched_row_counts)
 
         with open(self.contigs_csv) as contigs_csv, \
                 open(self.remap_csv, 'w') as remap_csv, \

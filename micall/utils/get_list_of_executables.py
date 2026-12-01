@@ -5,17 +5,10 @@ import sys
 from typing import Sequence, Iterator
 import os
 from pathlib import Path
-import re
 
 
 def is_executable_script(content: str) -> bool:
-    if content.startswith("#!"):
-        return True
-
-    if re.findall(r'__name__.+__main__', content):
-        return True
-
-    return False
+    return content.startswith("#!")
 
 
 def iterate_executables() -> Iterator[Path]:
@@ -66,4 +59,4 @@ def main(argv: Sequence[str]) -> int:
 
 
 if __name__ == "__main__":
-    exit(main(sys.argv[1:]))
+    exit(main(sys.argv[1:]))  # noqa: PLR1722

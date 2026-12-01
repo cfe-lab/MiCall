@@ -1,3 +1,4 @@
+#! /usr/bin/env python3
 """ Copy result files to shared folder so they can be compared.
 
 They should also be processed by the report scripts.
@@ -59,7 +60,7 @@ def main():
         rsync_args = ['rsync', '-a', results_path, target_path]
         if args.delete:
             rsync_args.append('--delete')
-        run(rsync_args)
+        run(rsync_args)  # noqa: PLW1510
         print('Done: ' + run_name)
     print('Done.')
 

@@ -1,3 +1,4 @@
+#! /usr/bin/env python3
 import csv
 import os
 import shutil
@@ -124,7 +125,7 @@ def genreport_rerun(source, working):
             for i, group in enumerate(groups):
                 working_path = os.path.join(working, group.names[0])
                 sample_name = os.path.basename(working_path)
-                with open(os.path.join(working_path, file_name), 'r') as source:
+                with open(os.path.join(working_path, file_name), 'r') as source:  # noqa: PLR1704
                     source_reader = csv.reader(source)
                     for j, row in enumerate(source_reader):
                         if j != 0:
