@@ -97,7 +97,7 @@ def create_proviral_artifact_archive(result_folder: Path, destination: Path) -> 
     folder = result_folder / 'proviral'
     if not folder.is_dir() or folder.is_symlink():
         raise ValueError('Missing or invalid Proviral directory')
-    included = set()
+    included: set[str] = set()
     expanded = 0
     with zipfile.ZipFile(destination, 'w') as archive:
         def add(name, source, size):
