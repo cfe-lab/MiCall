@@ -12,7 +12,6 @@
 # - Always creates done_qai_upload flag, even when coverage_scores.csv is missing
 
 import csv
-import re
 import typing
 from argparse import SUPPRESS
 from collections import defaultdict
@@ -33,7 +32,7 @@ from micall.monitor import qai_helper
 from micall.utils import sample_sheet_parser
 from micall.core.project_config import ProjectConfig, G2P_SEED_NAME
 from micall.monitor import disk_operations
-from micall.monitor.proviral_artifacts import upload_proviral_artifacts
+from micall.monitor.proviral_artifacts import upload_proviral
 
 logger = logging.getLogger('update_qai')
 
@@ -44,37 +43,7 @@ SLEEP_SECONDS = 60
 
 
 def retry_operation(operation, operation_name: str):
-    """Execute an operation with retry logic for both network and disk failures.
-
-    This function handles:
-    - Network failures (requests exceptions, connection errors)
-    - Disk failures (IO errors, permission errors)
-    - QAI API failures (authentication, server errors)
-    - File system issues (missing files, corrupted data)
-
-    It does NOT retry a failure that retrying cannot fix. qai_helper raises
-    QaiRequestRejected for a response QAI permanently refused -- a 422 for a
-    malformed row, a 404 for a record that does not exist -- and those
-    propagate immediately. Without that, a single unprocessable row would be
-    retried every few minutes for MAXIMUM_RETRY_TIME, which is 24 hours, holding
-    the whole run's upload open against a request that will never succeed. The
-    fix is in the classification, deliberately not in having QAI report 5xx
-    instead: 422 is the correct status for a row that cannot be stored as sent,
-    and misreporting it would be a lie the client then acts on.
-
-    Args:
-        operation: Callable that performs the operation
-        operation_name: Human-readable name for logging
-
-    Returns:
-        The result of the successful operation
-
-    Raises:
-        The original exception when the failure is permanent, so the caller sees
-        why rather than a generic "failed after 1 day of retrying".
-        RuntimeError if a retryable failure keeps failing for longer than
-        MAXIMUM_RETRY_TIME.
-    """
+    """Retry transient QAI and disk failures, but not permanent rejections."""
 
     attempt_count = 0
     start_time = None
@@ -85,20 +54,8 @@ def retry_operation(operation, operation_name: str):
             return operation()
         except Exception as ex:
             if qai_helper.is_permanent_failure(ex):
-                # No elapsed time, no attempt count, no backoff, and no import
-                # of the Kive client to get the backoff from. This is a final
-                # answer about this request, and retrying it for a day would
-                # only delay the operator finding out.
-                logger.error(
-                    '%s was permanently refused; not retrying',
-                    operation_name,
-                )
                 raise
 
-            # Imported here rather than at the top of the function so that
-            # deciding a failure is permanent does not require loading the Kive
-            # client. kive_watcher is the pipeline's largest module and it is
-            # irrelevant to a row QAI has already refused.
             from micall.monitor.kive_watcher import wait_for_retry
 
             attempt_count += 1
@@ -479,221 +436,6 @@ def upload_review_to_qai(coverage_file: TextIO, collated_counts_file: TextIO, ca
     )
 
 
-def proviral_result_file(result_folder: Path) -> Path:
-    """The one Proviral file that exists on disk.
-
-    table_precursor.csv is in kive_watcher's DOWNLOADED_RESULTS, so it is
-    downloaded from Kive and collated to <result_folder>/proviral/.
-
-    aligned_table_precursor.csv is NOT in that list. It is named nowhere else in
-    the repository, it is never downloaded, and it never exists on disk, so the
-    aligned upload that used to live here could only ever raise FileNotFoundError
-    -- after the real upload had already succeeded, and outside any
-    retry_operation, so it would propagate and fail the whole version folder.
-    There is no aligned endpoint on the QAI side either. Dropping it is the fix;
-    re-adding it would require adding the file to DOWNLOADED_RESULTS first.
-    """
-    return Path(result_folder) / "proviral" / "table_precursor.csv"
-
-
-def proviral_contig_metrics(result_folder: Path) -> Optional[Dict[str, List[int]]]:
-    """Read assembly contig lengths, never nucleotide data or made-up names.
-
-    Proviral table_precursor.csv is one selected *sequence* per sample. It is
-    not a contig inventory: it can be derived from a conseq and will miss other
-    contigs. MiCall's collated denovo/unstitched_contigs.csv is the assembly
-    input passed to CFEProviral and includes the sample column added by
-    KiveWatcher.extract_csv.
-    """
-    contigs_path = Path(result_folder) / 'denovo' / 'unstitched_contigs.csv'
-    if not contigs_path.is_file():
-        logger.warning('Assembly contigs CSV unavailable; contig counts/lengths will be unknown')
-        return None
-
-    lengths: Dict[str, List[int]] = defaultdict(list)
-    with contigs_path.open(newline='') as csvfile:
-        reader = csv.DictReader(csvfile)
-        if not reader.fieldnames or not {'sample', 'contig'}.issubset(reader.fieldnames):
-            raise ValueError('Assembly contigs CSV must have sample and contig columns')
-        for row in reader:
-            sample, contig = row.get('sample'), row.get('contig')
-            if not sample or not contig:
-                raise ValueError('Assembly contigs CSV contains an empty sample or contig')
-            lengths[sample].append(len(contig))
-    return lengths
-
-
-def proviral_qc_failures(result_folder: Path, run_id: str,
-                         metrics: Optional[Dict[str, List[int]]]) -> List[Dict[str, object]]:
-    """Build nameless QC failure results from CFEProviral's outcome_summary.csv.
-
-    table_precursor.csv contains only samples that reached intactness analysis.
-    The outcome summary also contains the samples that failed QC. Validate the
-    complete outcome inventory *before* uploading any rows so an inconsistent
-    pair of files cannot silently report a successful partial import.
-    """
-    outcome_path = result_folder / 'proviral' / 'outcome_summary.csv'
-    if not outcome_path.is_file():
-        with (result_folder / 'proviral' / 'table_precursor.csv').open(newline='') as f:
-            fields = csv.DictReader(f).fieldnames or []
-        if 'MyVerdict' in fields:
-            raise ValueError('CFEProviral outcome_summary.csv required to report QC failures')
-        return []  # Only older legacy contig uploads lacked an outcome summary.
-
-    with (result_folder / 'proviral' / 'table_precursor.csv').open(newline='') as f:
-        reader = csv.DictReader(f)
-        if not reader.fieldnames or not {'sample', 'MyVerdict'}.issubset(reader.fieldnames):
-            raise ValueError('CFEProviral table_precursor.csv needs sample and MyVerdict columns')
-        analysed_samples = [row['sample'] for row in reader]
-    if not all(analysed_samples) or len(set(analysed_samples)) != len(analysed_samples):
-        raise ValueError('Repeated sample or empty sample name in CFEProviral table_precursor.csv')
-
-    failures: List[Dict[str, object]] = []
-    seen: Set[str] = set()
-    passed_samples: Set[str] = set()
-    with outcome_path.open(newline='') as f:
-        reader = csv.DictReader(f)
-        if not reader.fieldnames or not {'sample', 'passed', 'error'}.issubset(reader.fieldnames):
-            raise ValueError('CFEProviral outcome summary needs sample, passed and error columns')
-        for row in reader:
-            sample = (row.get('sample') or '').strip()
-            if not sample or sample in seen:
-                raise ValueError('CFEProviral outcome summary has empty or duplicate samples')
-            seen.add(sample)
-            passed = (row.get('passed') or '').strip()
-            if passed == 'True':
-                passed_samples.add(sample)
-                continue
-            if passed != 'False':
-                raise ValueError('CFEProviral outcome summary has unknown QC status')
-            error = (row.get('error') or '').strip()
-            if not error:
-                raise ValueError('CFEProviral QC failure has no error')
-            verdict = f'QC: {error}'
-            if len(verdict) > 100:  # QAI's overall_verdict column limit.
-                raise ValueError('CFEProviral QC error exceeds QAI verdict limit')
-            failure: Dict[str, object] = {
-                'lab_miseq_run_id': run_id,
-                'sample': sample,
-                'record_type': 'sample_summary',
-                'verdict': verdict,
-            }
-            if metrics is not None:
-                lengths = metrics.get(sample, [])
-                failure['contig_count'] = len(lengths)
-                failure['contig_lengths'] = ','.join(str(n) for n in lengths)
-            failures.append(failure)
-
-    if passed_samples != set(analysed_samples):
-        raise ValueError('CFEProviral outcome summary disagrees with table_precursor samples')
-    return failures
-
-
-def upload_proviral_tables(session: Session, result_folder: Path, run: Run) -> None:
-    """Upload all CFEProviral outcomes, including samples that failed QC."""
-    result_folder = Path(result_folder)
-    proviral_file: Path = proviral_result_file(result_folder)
-    run_id = str(run['id'])
-    metrics = proviral_contig_metrics(result_folder)
-    # Read and validate QC outcomes before making the first HTTP write.
-    failures = proviral_qc_failures(result_folder, run_id, metrics)
-    rows = upload_proviral_csv(session, run_id, proviral_file, '/proviral/create',
-                              contig_metrics=metrics)
-    for failure in failures:
-        rows.append(retry_operation(
-            lambda failure=failure: session.post_json('/proviral/create', failure),
-            'Posting Proviral QC failure to /proviral/create'
-        ))
-    completion = retry_operation(
-        lambda: session.post_json('/proviral/complete', {
-            'lab_miseq_run_id': run_id,
-            'rows_expected': len(rows),
-        }),
-        'Recording Proviral upload completion'
-    )
-    if isinstance(completion, dict) and completion.get('import_state') not in (None, 'complete'):
-        raise qai_helper.QaiRequestRejected(
-            'QAI did not record the Proviral upload as complete'
-        )
-    logger.info('proviral upload of %d row(s) complete for run %s',
-                len(rows), run_id)
-
-
-def _cfeproviral_upload_row(row: Dict[str, str], run_id: str,
-                            lengths: Optional[List[int]]) -> Dict[str, object]:
-    """Prepare a sample-summary call without nucleotide text or contig names.
-
-    The cleaned 'sequence' and 25 gene fields contain nucleotide bases, not
-    identifier/contig length data. This wire shape is explicitly sample-level.
-    """
-    sample = row.get('sample') or ''
-    main_defect = (row.get('MyVerdict') or '').strip()
-    verdict = ('Intact' if main_defect == 'Intact'
-               else 'Defective' if main_defect else '')
-    safe_row: Dict[str, object] = {
-        'lab_miseq_run_id': run_id,
-        'sample': sample,
-        'record_type': 'sample_summary',
-        'verdict': verdict,
-    }
-    if lengths is not None:
-        safe_row['contig_count'] = len(lengths)
-        safe_row['contig_lengths'] = ','.join(str(n) for n in lengths)
-    if main_defect and main_defect != 'Intact':
-        safe_row['main_defect'] = main_defect
-    for key in ('cfeproviral_version', 'cfeintact_version', 'micall_version'):
-        if row.get(key):
-            safe_row[key] = row[key]
-    return safe_row
-
-
-def upload_proviral_csv(session: Session, run_id: str, csv_path: Path, endpoint: str,
-                        contig_metrics: Optional[Dict[str, List[int]]] = None) -> List[object]:
-    responses: List[object] = []
-    with open(csv_path, newline='') as csvfile:
-        reader = csv.DictReader(csvfile)
-        rows = list(reader)
-        if reader.fieldnames and 'MyVerdict' in reader.fieldnames:
-            # One sample summary per sample. Validate every identity BEFORE
-            # any HTTP write; no partial upload of a malformed CSV.
-            if not {'sample', 'sequence'}.issubset(reader.fieldnames):
-                raise ValueError('CFEProviral summary must have sample and sequence columns')
-            seen: Set[str] = set()
-            for row in rows:
-                sample = row.get('sample') or ''
-                if not sample.strip():
-                    raise ValueError('CFEProviral summary has an empty sample name')
-                if sample in seen:
-                    raise ValueError('Repeated sample in CFEProviral summary')
-                seen.add(sample)
-
-        for row in rows:
-            if reader.fieldnames and 'MyVerdict' in reader.fieldnames:
-                sample = row.get('sample') or ''
-                lengths = None if contig_metrics is None else contig_metrics.get(sample, [])
-                upload_row = _cfeproviral_upload_row(row, run_id, lengths)
-            else:
-                # Old legacy records explicitly carry an opaque sequence ID.
-                # Still fail closed on DNA-shaped or partly renamed input.
-                if any(k in row for k in ('cfeproviral_version', 'cfeintact_version')):
-                    raise ValueError('Unrecognized Proviral CSV: missing MyVerdict')
-                if 'verdict' not in row:
-                    raise ValueError('Unrecognized Proviral CSV: missing verdict')
-                if (len(row.get('sequence') or '') > 150 or
-                    any(re.fullmatch(r'[ACGTRYSWKMBDHVN-]{12,}', value or '', re.I)
-                        for key, value in row.items()
-                        if key not in ('lab_miseq_run_id', 'sample', 'verdict'))):
-                    raise ValueError('Proviral row contains nucleotide sequence, refusing upload')
-                upload_row = dict(row)
-                upload_row['lab_miseq_run_id'] = run_id
-            response = retry_operation(
-                lambda: session.post_json(endpoint, upload_row),
-                f"Posting proviral data to {endpoint}"
-            )
-            responses.append(response)
-    return responses
-
-
 def clean_runname(runname: str) -> str:
     try:
         rundate = datetime.strptime(runname, '%d-%b-%y')
@@ -755,6 +497,11 @@ def load_ok_sample_regions(result_folder: str) -> Set[Tuple[str, str, str]]:
     return ok_sample_regions
 
 
+def upload_inputs(result_folder: Path) -> tuple[bool, bool]:
+    return ((result_folder / 'coverage_scores.csv').is_file(),
+            (result_folder / 'proviral').is_dir())
+
+
 def process_folder(item: Tuple[Path, PipelineType], qai_server: str, qai_user: str, qai_password: str, pipeline_version: str) -> None:
     result_folder: Path
     pipeline_group: PipelineType
@@ -780,45 +527,32 @@ def process_folder(item: Tuple[Path, PipelineType], qai_server: str, qai_user: s
         retry_qai_login(session, qai_server, qai_user, qai_password, f"{result_folder}")
         run = retry_find_run(session, experiment_name)
 
-        # PROVIRAL
-        #
-        # Proviral does not need its own done-marker or its own pass through
-        # upload_loop. By the time this runs, done_all_processing exists, and
-        # kive_watcher.check_completed_folders only touches that flag once
-        # every active pipeline group -- PROVIRAL included -- has been collated
-        # into this same Results/version_<v>/ tree. So proviral/table_precursor.csv
-        # is already here, and the existing once-per-version-folder pass is the
-        # right place to upload it. Adding a second pass would mean a second
-        # done-marker, a second scan, and a second failure mode, in exchange for
-        # nothing.
-        #
-        # The guard is the file's existence rather than the pipeline group,
-        # because this function is called with PipelineType.MAIN for every
-        # version folder and Proviral only runs for NFL-project samples. A run
-        # with no Proviral results has no proviral/ subfolder, and that is a
-        # normal outcome, not a failure to report.
+        result_folder = Path(result_folder)
         if pipeline_group == PipelineType.PROVIRAL:
-            upload_proviral_tables(session, result_folder, run)
-            upload_proviral_artifacts(session, result_folder, str(run['id']), retry_operation)
-        elif proviral_result_file(result_folder).is_file():
-            upload_proviral_tables(session, result_folder, run)
-            upload_proviral_artifacts(session, result_folder, str(run['id']), retry_operation)
-
-        # DENOVO
-        if pipeline_group in (PipelineType.DENOVO_MAIN,
-                              PipelineType.DENOVO_MIDI,
-                              PipelineType.DENOVO_RESISTANCE):
-            # Do nothing
-            pass
-        # REMAPPED
+            upload_proviral(session, result_folder, str(run['id']), retry_operation)
         elif pipeline_group == PipelineType.MAIN:
-            retry_operation(
-                lambda: process_remapped(result_folder, session, run, pipeline_version),
-                f"Processing remapped data for {result_folder}"
-            )
-        # Anything else has no QAI upload step.
-        else:
-            pass
+            # Preserve the clinical upload even if Proviral fails, and vice versa.
+            remapped, proviral = upload_inputs(result_folder)
+            if not remapped and not proviral:
+                raise FileNotFoundError('No QAI upload inputs')
+            errors = []
+            if remapped:
+                try:
+                    retry_operation(
+                        lambda: process_remapped(result_folder, session, run, pipeline_version),
+                        f"Processing remapped data for {result_folder}"
+                    )
+                except Exception as ex:  # noqa: BLE001
+                    errors.append(ex)
+            if proviral:
+                try:
+                    upload_proviral(session, result_folder, str(run['id']), retry_operation)
+                except Exception as ex:  # noqa: BLE001
+                    errors.append(ex)
+            if len(errors) == 1:
+                raise errors[0]
+            if errors:
+                raise ExceptionGroup("QAI uploads failed", errors)
 
 
 def process_remapped(result_folder: Path, session: Session, run: Run, pipeline_version: str) -> None:
@@ -895,23 +629,8 @@ def upload_loop(qai_server: str, qai_user: str, qai_password: str, pipeline_vers
 
             for results_path in results_paths:
                 done_qai_flag = results_path / 'done_qai_upload'
-                coverage_scores = results_path / 'coverage_scores.csv'
-                proviral_file = proviral_result_file(results_path)
-
-                def check_uploadable_files():
-                    """Which of this folder's QAI uploads have anything to do.
-
-                    The two are independent. coverage_scores.csv gates the
-                    remapped upload; proviral/table_precursor.csv gates the
-                    Proviral upload. Deciding both from the coverage file alone
-                    would silently skip Proviral for any run whose remapped
-                    output is missing, and a skipped Proviral upload is exactly
-                    the silent-failure mode this path is being fixed to remove.
-                    """
-                    return coverage_scores.exists(), proviral_file.is_file()
-
                 has_coverage_file, has_proviral_file = retry_operation(
-                    check_uploadable_files,
+                    partial(upload_inputs, results_path),
                     f"Checking upload inputs for {results_path}",
                 )
 
@@ -926,7 +645,7 @@ def upload_loop(qai_server: str, qai_user: str, qai_password: str, pipeline_vers
                         status = 'failed'
                 else:
                     logger.debug("Skipping QAI upload for %s (no coverage_scores.csv "
-                                 "and no proviral/table_precursor.csv)", results_path)
+                                 "and no proviral directory)", results_path)
                     status = 'skipped'
 
                 def write_done_flag():
