@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import tarfile
+import tempfile
 from collections import namedtuple
 from csv import DictWriter, DictReader
 from datetime import datetime, timedelta
@@ -11,7 +12,7 @@ from enum import Enum
 from itertools import count
 from pathlib import Path
 from queue import Full, Queue
-from typing import IO, Callable, Mapping, Optional, Sequence, Iterable, TextIO, TypeVar
+from typing import IO, Callable, Mapping, Optional, Sequence, Iterable, TypeVar
 
 from io import StringIO, BytesIO
 from time import sleep
@@ -24,10 +25,11 @@ from kiveapi import KiveAPI, KiveClientException, KiveRunFailedException
 import urllib3
 
 from micall.drivers.run_info import parse_read_sizes
-from micall.monitor.types import Batch, ALLOWED_GROUPS, Item, PipelineType, PIPELINE_GROUPS, Run, RunDataset, RunCreationDataset, ConfigInterface
+from micall.monitor.types import Batch, ALLOWED_GROUPS, Item, PipelineType, PIPELINE_GROUPS, Run, RunDataset, DatasetReference, RunCreationDataset, ConfigInterface
 from micall.monitor.sample_watcher import SampleWatcher, FolderWatcher
 from micall.monitor.find_groups import SampleGroup, find_groups
 from micall.monitor import disk_operations
+from micall.utils.kive_collate import DOWNLOADED_RESULTS, get_output_filename
 from micall.utils.check_sample_sheet import check_sample_name_consistency
 from micall.utils.list_fastq_files import find_fastq_source_folder, list_fastq_file_names
 from miseqinteropreader.error_metrics_parser import write_phix_csv
@@ -41,52 +43,6 @@ MINIMUM_RETRY_WAIT = timedelta(seconds=5)
 MAXIMUM_RETRY_WAIT = timedelta(days=1)
 MAXIMUM_RETRY_TIME = timedelta(days=1)
 MAX_RUN_NAME_LENGTH = 60
-DOWNLOADED_RESULTS = ['remap_counts_csv',
-                      'conseq_csv',
-                      'conseq_all_csv',
-                      'conseq_region_csv',
-                      'conseq_ins_csv',
-                      'concordance_csv',
-                      'concordance_seed_csv',
-                      'insertions_csv',
-                      'failed_csv',
-                      'nuc_csv',
-                      'amino_csv',
-                      'failed_align_csv',
-                      'g2p_csv',
-                      'g2p_summary_csv',
-                      'coverage_scores_csv',
-                      'coverage_maps_tar',
-                      'cascade_csv',
-                      'mixed_counts_csv',
-                      'mixed_amino_csv',
-                      'mixed_amino_merged_csv',
-                      'resistance_csv',
-                      'mutations_csv',
-                      'nuc_mutations_csv',
-                      'resistance_fail_csv',
-                      'resistance_consensus_csv',
-                      'wg_fasta',
-                      'mid_fasta',
-                      'unstitched_cascade_csv',
-                      'unstitched_conseq_csv',
-                      'unstitched_contigs_csv',
-                      'contigs_csv',
-                      'stitcher_plot_svg',
-                      'alignment_svg',
-                      'alignment_png',
-                      'assembly_fasta',
-                      'genome_coverage_csv',
-                      'genome_coverage_svg',
-                      'genome_concordance_svg',
-                      'read_entropy_csv',
-                      'outcome_summary_csv',  # proviral outputs
-                      'conseqs_primers_csv',
-                      'contigs_primers_csv',
-                      'table_precursor_csv',
-                      'proviral_landscape_csv',
-                      'hivseqinr_results_tar',  # TODO: remove when proviral is finally updated.
-                      'detailed_results_tar']
 
 # noinspection PyArgumentList
 FolderEventType = Enum('FolderEventType', 'ADD_SAMPLE FINISH_FOLDER')
@@ -98,6 +54,8 @@ kiveapi.kiveapi.logger.setLevel(logging.ERROR)  # Suppress routine credential re
 urllib3.connectionpool.log.setLevel(logging.ERROR)
 
 T = TypeVar('T')
+COLLATION_INPUT_NAME = 'inputs'
+COLLATION_OUTPUT_NAME = 'output'
 
 def open_kive(server_url: str) -> KiveAPI:
     session = KiveAPI(server_url)
@@ -310,10 +268,6 @@ def trim_run_name(run_name: str) -> str:
     return run_name
 
 
-def get_output_filename(output_name: str) -> str:
-    return '.'.join(output_name.rsplit('_', 1))
-
-
 def wait_for_retry(attempt_count: int, start_time: datetime) -> None:
     """Wait with exponential backoff, logging warnings after 1 hour, info messages before."""
     delay = calculate_retry_wait(MINIMUM_RETRY_WAIT,
@@ -336,20 +290,6 @@ def calculate_retry_wait(min_wait: timedelta, max_wait: timedelta, attempt_count
     seconds = min_seconds * (2 ** (attempt_count - 1))
     seconds = min(seconds, max_wait.total_seconds())
     return timedelta(seconds=seconds)
-
-
-def get_scratch_path(results_path: Path, pipeline_group: PipelineType) -> Path:
-    if pipeline_group == PipelineType.MAIN:
-        scratch_name = "scratch"
-    elif pipeline_group == PipelineType.DENOVO_MAIN:
-        scratch_name = "scratch_denovo"
-    elif pipeline_group == PipelineType.PROVIRAL:
-        scratch_name = "scratch_proviral"
-    else:
-        assert pipeline_group == PipelineType.MIXED_HCV_MAIN
-        scratch_name = "scratch_mixed_hcv"
-    scratch_path = results_path / scratch_name
-    return scratch_path
 
 
 def get_collated_path(results_path: Path, pipeline_group: PipelineType) -> Path:
@@ -381,15 +321,17 @@ class KiveWatcher:
         self.folder_watchers: dict[str, FolderWatcher] = {}  # {base_calls_folder: FolderWatcher}
         self.app_urls: dict[str | int, str] = {}  # {app_id: app_url}
         self.app_args: dict[str | int, dict[str, str]] = {}  # {app_id: {arg_name: arg_url}}
+        self.app_argument_lists: dict[str | int, list[dict[str, object]]] = {}  # {app_id: [argument_dict]}
         self.external_directory_path: Optional[Path] = None
         self.external_directory_name: Optional[str] = None
+        self.collation_runs: dict[tuple[str, PipelineType], Run] = {}
 
     def is_full(self) -> bool:
         if self.config is None:
             raise RuntimeError("KiveWatcher config is not set.")
         active_count = sum(folder_watcher.active_run_count
                            for folder_watcher in self.folder_watchers.values())
-        return active_count >= self.config.max_active
+        return active_count + len(self.collation_runs) >= self.config.max_active
 
     def is_idle(self) -> bool:
         return not self.folder_watchers
@@ -410,8 +352,47 @@ class KiveWatcher:
                         for argument in arguments
                         if argument['type'] == 'I'}
             self.app_args[app_id] = kive_app
+            self.app_argument_lists[app_id] = list(arguments)
             self.app_urls[app_id] = arguments[0]['app']
         return kive_app
+
+    def validate_collation_app_signature(self, app_id: int) -> None:
+        """Ensure the collation app has the expected optional-multiple input signature.
+
+        Expected KIVE signature:
+        - Input argument named 'inputs' with type='I', position=None, allow_multiple=True
+        - Output argument named 'output' with type='O'
+        """
+        # Populate cached argument metadata when possible.
+        self.get_kive_arguments(app_id)
+        arguments = self.app_argument_lists.get(app_id)
+        if not arguments or len(arguments) != 2:
+            raise RuntimeError(f'Collation app {app_id} must have exactly one input and one output.')
+
+        input_argument = next(
+            (arg for arg in arguments
+             if arg.get('name') == COLLATION_INPUT_NAME and arg.get('type') == 'I'),
+            None)
+        if input_argument is None:
+            raise RuntimeError(
+                f'Collation app {app_id} is missing required input argument {COLLATION_INPUT_NAME!r}.')
+
+        is_optional_multiple = (input_argument.get('position') is None and
+                                bool(input_argument.get('allow_multiple')))
+        if not is_optional_multiple:
+            raise RuntimeError(
+                f'Collation app {app_id} argument {COLLATION_INPUT_NAME!r} must be optional multiple '
+                f'(formatted as --{COLLATION_INPUT_NAME}* in KIVE_INPUTS). '
+                f'Got position={input_argument.get("position")!r}, '
+                f'allow_multiple={input_argument.get("allow_multiple")!r}.')
+
+        output_argument = next(
+            (arg for arg in arguments
+             if arg.get('name') == COLLATION_OUTPUT_NAME and arg.get('type') == 'O'),
+            None)
+        if (output_argument is None or output_argument.get('position') != 1
+                or output_argument.get('allow_multiple') is not False):
+            raise RuntimeError(f'Collation app {app_id} must have one fixed output named {COLLATION_OUTPUT_NAME!r}.')
 
     def get_kive_container_name(self, app_id: str | int) -> str:
         """ Get the container name for a container app. """
@@ -653,246 +634,222 @@ class KiveWatcher:
             for pipeline_group in list(folder_watcher.active_pipeline_groups):
                 if not folder_watcher.is_pipeline_group_finished(pipeline_group):
                     continue
-                results_path = self.collate_folder(folder_watcher,
-                                                   pipeline_group)
+                if pipeline_group == PipelineType.FILTER_QUALITY:
+                    folder_watcher.active_pipeline_groups.remove(pipeline_group)
+                    if folder_watcher.is_folder_failed:
+                        disk_operations.write_text(
+                            folder_watcher.run_folder / 'errorprocessing',
+                            'Filter quality failed in Kive.\n')
+                        self._remove_folder_state(folder)
+                    else:
+                        self._mark_pipeline_group_complete(folder,
+                                                          folder_watcher,
+                                                          pipeline_group,
+                                                          self.get_results_path(folder_watcher))
+                    continue
+
+                failed_samples = sorted(
+                    sw.sample_group.enum
+                    for sw in folder_watcher.sample_watchers
+                    if sw.is_failed)
+                if failed_samples:
+                    disk_operations.write_text(
+                        folder_watcher.run_folder / 'errorprocessing',
+                        f'Samples failed in Kive: {", ".join(failed_samples)}.\n')
+                    self._remove_folder_state(folder)
+                    break
+
+                collation_key = (folder, pipeline_group)
+                collation_run = self.collation_runs.get(collation_key)
+
+                if collation_run is None:
+                    collation_run = self.run_collation_pipeline(folder_watcher,
+                                                                pipeline_group)
+                    if collation_run is None:
+                        raise RuntimeError(
+                            f'Failed to launch Kive collation for {folder_watcher.run_name} '
+                            f'pipeline group {pipeline_group.name}.')
+                    self.collation_runs[collation_key] = collation_run
+                    continue
+
+                collation_result = self.poll_collation_run(folder_watcher,
+                                                           pipeline_group,
+                                                           collation_run)
+                if collation_result is None:
+                    continue
+                self.collation_runs.pop(collation_key, None)
+                results_path, is_successful = collation_result
+
+                if not is_successful:
+                    self._remove_folder_state(folder)
+                    break
+
                 folder_watcher.active_pipeline_groups.remove(pipeline_group)
-                if results_path is not None:  # noqa: SIM102
-                    if not folder_watcher.active_pipeline_groups:
-                        disk_operations.touch(results_path / "done_all_processing")
-                        self.folder_watchers.pop(folder)
-                if not self.folder_watchers:
-                    logger.info('No more folders to process.')
+                self._mark_pipeline_group_complete(folder,
+                                                  folder_watcher,
+                                                  pipeline_group,
+                                                  results_path)
 
-    def collate_folder(self, folder_watcher: FolderWatcher, pipeline_group: PipelineType) -> Optional[Path]:
-        """ Collate scratch files for a run folder.
+    def _remove_folder_state(self, folder: str) -> None:
+        self.folder_watchers.pop(folder, None)
+        self.loaded_folders.discard(folder)
+        for key in list(self.collation_runs):
+            if key[0] == folder:
+                self.collation_runs.pop(key, None)
+        if not self.folder_watchers:
+            logger.info('No more folders to process.')
 
-        :param FolderWatcher folder_watcher: holds details about the run folder
-        :param PipelineType pipeline_group: the group of runs to collate
-        """
-        results_path = self.get_results_path(folder_watcher)
+    def _mark_pipeline_group_complete(self,
+                                      folder: str,
+                                      folder_watcher: FolderWatcher,
+                                      pipeline_group: PipelineType,
+                                      results_path: Optional[Path]) -> None:
+        if results_path is not None and not folder_watcher.active_pipeline_groups:
+            disk_operations.touch(results_path / "done_all_processing")
+            self._remove_folder_state(folder)
+            return
+        if not self.folder_watchers:
+            logger.info('No more folders to process.')
 
-        error_message = None
-        if folder_watcher.is_folder_failed:
-            error_message = 'Filter quality failed in Kive.'
-        else:
-            failed_sample_names = [
-                sample_watcher.sample_group.enum
-                for sample_watcher in folder_watcher.sample_watchers
-                if sample_watcher.is_failed]
-            if failed_sample_names:
-                error_message = 'Samples failed in Kive: {}.'.format(
-                    ', '.join(failed_sample_names))
-        if error_message is not None:
-            run_path = (results_path / "../..").resolve()
-            disk_operations.write_text(run_path / 'errorprocessing', error_message + '\n')
-            logger.error('Error in folder %s: %s', run_path, error_message)
-            return None
-        if pipeline_group == PipelineType.FILTER_QUALITY:
-            return results_path
-        scratch_path = get_scratch_path(results_path, pipeline_group)
-        target_path = get_collated_path(results_path, pipeline_group)
-        logger.info('Collating results in %s', target_path)
-        self.copy_outputs(folder_watcher, scratch_path, target_path)
-        disk_operations.rmtree(scratch_path)
-        disk_operations.touch(target_path / 'doneprocessing')
-        return results_path
+    def run_collation_pipeline(self,
+                               folder_watcher: FolderWatcher,
+                               pipeline_group: PipelineType) -> Optional[Run]:
+        if self.config.micall_collation_pipeline_id is None:
+            raise RuntimeError('Collation pipeline ID is not configured.')
 
-    def copy_outputs(self,
-                     folder_watcher: FolderWatcher,
-                     scratch_path: Path,
-                     results_path: Path) -> None:
-        disk_operations.mkdir_p(results_path, exist_ok=True)
-        for output_name in DOWNLOADED_RESULTS:
-            if output_name == 'coverage_maps_tar':
-                self.extract_coverage_maps(folder_watcher,
-                                           scratch_path,
-                                           results_path)
-                continue
-            if output_name.endswith('_tar'):
-                self.extract_archive(folder_watcher,
-                                     scratch_path,
-                                     results_path,
-                                     output_name)
-                continue
-            if output_name == 'alignment_svg':
-                self.move_alignment_plot(folder_watcher,
-                                         '.svg',
-                                         scratch_path,
-                                         results_path)
-                continue
-            if output_name == 'alignment_png':
-                self.move_alignment_plot(folder_watcher,
-                                         '.png',
-                                         scratch_path,
-                                         results_path)
-                continue
-            if output_name == 'genome_coverage_svg':
-                self.move_genome_coverage(folder_watcher,
-                                          scratch_path,
-                                          results_path)
-                continue
-            if output_name == 'stitcher_plot_svg':
-                self.move_stitcher_plot(folder_watcher,
-                                       scratch_path,
-                                       results_path)
-                continue
-            source_count = 0
-            filename = get_output_filename(output_name)
-            target_path = results_path / filename
-            with disk_operations.disk_file_operation(target_path, 'w') as target:
-                for sample_name in folder_watcher.all_samples:
-                    sample_name = trim_name(sample_name)
-                    source_path = scratch_path / sample_name / filename
-                    if not source_path.exists():
-                        logger.debug('Source file %s does not exist, skipping.',
-                                       source_path)
+        self.validate_collation_app_signature(self.config.micall_collation_pipeline_id)
+
+        references: dict[tuple[str, str], str] = {}
+        for sample_watcher in folder_watcher.sample_watchers:
+            for pipeline_type, run in sample_watcher.runs.items():
+                if PIPELINE_GROUPS[pipeline_type] != pipeline_group:
+                    continue
+                sample_name = self.get_sample_name_for_pipeline(sample_watcher,
+                                                                pipeline_type)
+                if sample_name is None:
+                    continue
+                if 'datasets' not in run:
+                    raise RuntimeError(f"Completed run {run['id']} has no dataset list.")
+                for run_dataset in run['datasets']:
+                    if run_dataset['argument_type'] != 'O':
                         continue
+                    output_name = run_dataset['argument_name']
+                    if output_name not in DOWNLOADED_RESULTS:
+                        continue
+                    if run_dataset.get('dataset_purged'):
+                        raise RuntimeError(f"Cannot collate purged output {output_name} from run {run['id']}.")
+                    key = (trim_name(sample_name), output_name)
+                    if key in references:
+                        raise RuntimeError(f'Duplicate collation output for sample {key[0]}: {output_name}.')
+                    references[key] = run_dataset['dataset']
 
-                    with disk_operations.disk_file_operation(source_path, 'r') as source:
-                        if output_name.endswith('_fasta'):
-                            source_count += self.extract_fasta(source, target, sample_name)
-                        else:
-                            source_count += self.extract_csv(source,
-                                                             target,
-                                                             sample_name,
-                                                             source_count)
+        # The binding already provides its dataset URL. No per-file metadata
+        # requests are necessary. Sort for deterministic reuse after restarts.
+        input_datasets: list[DatasetReference] = []
+        manifest_rows: list[dict[str, str]] = []
+        for (sample_name, output_name), dataset_url in sorted(references.items()):
+            manifest_rows.append({'index': str(len(input_datasets)),
+                                  'sample': sample_name,
+                                  'output_name': output_name})
+            input_datasets.append({'url': dataset_url})
 
-            if not source_count:
-                disk_operations.unlink(target_path)
+        manifest_text = StringIO()
+        writer = DictWriter(manifest_text,
+                            ['index', 'sample', 'output_name'],
+                            lineterminator='\n')
+        writer.writeheader()
+        writer.writerows(manifest_rows)
+        manifest_dataset = self.find_or_upload_dataset(
+            BytesIO(manifest_text.getvalue().encode('utf8')),
+            f'{folder_watcher.run_name}_{pipeline_group.name.lower()}_collation_metadata.csv',
+            f'Collation metadata for {folder_watcher.run_name} {pipeline_group.name}.')
+        if manifest_dataset is None:
+            return None
 
-    @staticmethod
-    def extract_csv(source: TextIO, target: TextIO, sample_name: str, source_count: int) -> int:
-        reader = DictReader(source)
-        fieldnames = reader.fieldnames
-        if fieldnames is None:
-            # Empty file, nothing to copy.
-            return 0
-        fieldnames = list(fieldnames)
-        has_sample = 'sample' in fieldnames
-        if not has_sample:
-            fieldnames.insert(0, 'sample')
-        writer = DictWriter(target, fieldnames, lineterminator=os.linesep)
-        if source_count == 0:
-            # First source file, copy header.
-            writer.writeheader()
-        for row in reader:
-            if not has_sample:
-                row['sample'] = sample_name
-            writer.writerow(row)
-        return 1
-
-    @staticmethod
-    def extract_fasta(source: TextIO, target: TextIO, sample_name: str) -> int:
-        for line in source:
-            if line.startswith('>'):
-                target.write(f'>{sample_name},{line[1:]}')
-            else:
-                target.write(line)
-        return 1
+        return self.find_or_launch_run(
+            self.config.micall_collation_pipeline_id,
+            {
+                COLLATION_INPUT_NAME: [*input_datasets, manifest_dataset],
+            },
+            f'MiCall collation {pipeline_group.name.lower()} on {folder_watcher.run_name}',
+            folder_watcher.batch)
 
     @staticmethod
-    def extract_coverage_maps(folder_watcher: FolderWatcher, scratch_path: Path, results_path: Path) -> None:
-        coverage_path: Path = results_path / "coverage_maps"
-        disk_operations.mkdir_p(coverage_path, exist_ok=True)
-        for sample_name in folder_watcher.all_samples:
-            sample_name = trim_name(sample_name)
-            source_path = scratch_path / sample_name / 'coverage_maps.tar'
-            try:
-                with tarfile.open(source_path) as f:
-                    for source_info in f:
-                        filename = os.path.basename(source_info.name)
-                        target_path = coverage_path / (sample_name + '.' + filename)
-                        source = f.extractfile(source_info)
-                        if source is None:
-                            raise RuntimeError(f"Failed to extract {source_info.name} from {source_path}")
-                        with source, open(target_path, 'wb') as target:
-                            shutil.copyfileobj(source, target)
-            except FileNotFoundError:
-                pass
-        disk_operations.remove_empty_directory(coverage_path)
+    def get_sample_name_for_pipeline(sample_watcher: SampleWatcher,
+                                     pipeline_type: PipelineType) -> Optional[str]:
+        if pipeline_type in (PipelineType.MIDI,
+                             PipelineType.MIXED_HCV_MIDI,
+                             PipelineType.DENOVO_MIDI):
+            return sample_watcher.sample_group.names[1]
+        return sample_watcher.sample_group.names[0]
 
-    @staticmethod
-    def extract_archive(folder_watcher: FolderWatcher,
-                        scratch_path: Path,
-                        results_path: Path,
-                        output_name: str) -> None:
-        """ Extract contents of tar files.
+    def poll_collation_run(self,
+                           folder_watcher: FolderWatcher,
+                           pipeline_group: PipelineType,
+                           run: Optional[Run]) -> Optional[tuple[Path, bool]]:
+        if run is None:
+            return None
+        run_status: Run = self.kive_retry(lambda: self.session.endpoints.containerruns.get(run['id']))
+        state = run_status['state']
+        if state in ('N', 'L', 'R', 'S'):
+            return None
+        if state in ('X', 'F'):
+            results_path = self.get_results_path(folder_watcher)
+            run_path = (results_path / "../..").resolve()
+            disk_operations.write_text(
+                run_path / 'errorprocessing',
+                f'Kive collation failed for {pipeline_group.name} (state: {state}).\n')
+            return results_path, False
 
-        There will be a folder named after the output name, with a subfolder
-        for each sample.
-        :param folder_watcher: holds a list of all samples to extract from
-        :param scratch_path: parent folder of all sample working files
-        :param results_path: parent folder to extract into
-        :param output_name: the name of tar files to look for with "_tar"
-            instead of ".tar".
-        """
-        assert output_name.endswith('_tar'), output_name
-        archive_name = output_name[:-4]
-        output_path: Path = results_path / archive_name
-        disk_operations.mkdir_p(output_path, exist_ok=True)
-        for sample_name in folder_watcher.all_samples:
-            sample_name = trim_name(sample_name)
-            source_path = scratch_path / sample_name / (archive_name + '.tar')
-            try:
-                with tarfile.open(source_path) as f:
-                    sample_target_path = output_path / sample_name
-                    disk_operations.mkdir_p(sample_target_path, exist_ok=True)
-                    for source_info in f:
-                        filename = os.path.basename(source_info.name)
-                        target_path = sample_target_path / filename
-                        assert not target_path.exists(), target_path
-                        source = f.extractfile(source_info)
-                        if source is None:
-                            raise RuntimeError(f"Failed to extract {source_info.name} from {source_path}")
-                        with source, open(target_path, 'wb') as target:
-                            shutil.copyfileobj(source, target)
-                disk_operations.remove_empty_directory(sample_target_path)
-            except FileNotFoundError:
-                pass
-        disk_operations.remove_empty_directory(output_path)
+        if state != 'C':
+            raise RuntimeError(f'Unexpected collation run state: {state!r}')
+        run_datasets: Sequence[RunDataset] = self.kive_retry(
+            lambda: self.session.endpoints.containerruns.get(f"{run['id']}/dataset_list/"))
+        matches = [
+            run_dataset
+            for run_dataset in run_datasets
+            if run_dataset['argument_name'] == COLLATION_OUTPUT_NAME and run_dataset['argument_type'] == 'O'
+        ]
+        if len(matches) != 1:
+            raise RuntimeError('Collation run must have exactly one collated output dataset.')
 
-    @staticmethod
-    def move_alignment_plot(folder_watcher: FolderWatcher,
-                            extension: str,
-                            scratch_path: Path,
-                            results_path: Path) -> None:
-        alignment_path: Path = results_path / "alignment"
-        disk_operations.mkdir_p(alignment_path, exist_ok=True)
-        for sample_name in folder_watcher.all_samples:
-            sample_name = trim_name(sample_name)
-            source_path = scratch_path / sample_name / f'alignment{extension}'
-            target_path = alignment_path / f"{sample_name}_alignment{extension}"
-            if source_path.exists():
-                disk_operations.rename(source_path, target_path)
-        disk_operations.remove_empty_directory(alignment_path)
-
-    @staticmethod
-    def move_genome_coverage(folder_watcher: FolderWatcher, scratch_path: Path, results_path: Path) -> None:
-        plots_path = results_path / "genome_coverage"
-        disk_operations.mkdir_p(plots_path, exist_ok=True)
-        for sample_name in folder_watcher.all_samples:
-            sample_name = trim_name(sample_name)
-            source_path = scratch_path / sample_name / 'genome_coverage.svg'
-            target_path = plots_path / f"{sample_name}_genome_coverage.svg"
-            if source_path.exists():
-                disk_operations.rename(source_path, target_path)
-            concordance_path = scratch_path / sample_name / 'genome_concordance.svg'
-            target_concordance_path = plots_path / f"{sample_name}_genome_concordance.svg"
-            if concordance_path.exists():
-                disk_operations.rename(concordance_path, target_concordance_path)
-        disk_operations.remove_empty_directory(plots_path)
-
-    @staticmethod
-    def move_stitcher_plot(folder_watcher: FolderWatcher, scratch_path: Path, results_path: Path) -> None:
-        plots_path = results_path / "stitcher_plots"
-        disk_operations.mkdir_p(plots_path, exist_ok=True)
-        for sample_name in folder_watcher.all_samples:
-            sample_name = trim_name(sample_name)
-            source_path = scratch_path / sample_name / 'stitcher_plot.svg'
-            target_path = plots_path / f"{sample_name}_stitcher_plot.svg"
-            if source_path.exists():
-                disk_operations.rename(source_path, target_path)
-        disk_operations.remove_empty_directory(plots_path)
+        results_path = self.get_results_path(folder_watcher)
+        target_path = get_collated_path(results_path, pipeline_group)
+        disk_operations.mkdir_p(target_path, exist_ok=True)
+        dataset_url = matches[0]['dataset']
+        if matches[0].get('dataset_purged'):
+            raise RuntimeError('Collation output dataset was purged.')
+        allowed_directories = {name[:-4] for name in DOWNLOADED_RESULTS if name.endswith('_tar')}
+        allowed_directories.update(('alignment', 'genome_coverage', 'stitcher_plots'))
+        allowed_files = {get_output_filename(name) for name in DOWNLOADED_RESULTS
+                         if not name.endswith('_tar')}
+        # Validate and extract into an isolated staging directory. A bad archive
+        # must not publish a completion marker or overwrite another pipeline.
+        with tempfile.TemporaryDirectory(prefix='.collation-', dir=target_path) as work:
+            stage = Path(work)
+            collated_tar_path = stage / 'collated_results.tar'
+            extracted = stage / 'extracted'
+            extracted.mkdir()
+            self.kive_retry(lambda: self.download_file(dataset_url + 'download/', collated_tar_path))
+            with tarfile.open(collated_tar_path) as tar_file:
+                seen = set()
+                for member in tar_file.getmembers():
+                    path = Path(member.name)
+                    if (not path.parts or path.is_absolute() or '..' in path.parts
+                            or path in seen or not (member.isfile() or member.isdir())
+                            or (path.parts[0] not in allowed_directories
+                                and (len(path.parts) != 1 or path.name not in allowed_files
+                                     or not member.isfile()))):
+                        raise ValueError(f'Unexpected collation archive member {member.name!r}.')
+                    seen.add(path)
+                tar_file.extractall(extracted, filter='data')
+            for file_path in sorted(extracted.rglob('*')):
+                if file_path.is_file():
+                    destination = target_path / file_path.relative_to(extracted)
+                    disk_operations.mkdir_p(destination.parent, exist_ok=True)
+                    disk_operations.rename(file_path, destination)
+        disk_operations.touch(target_path / 'doneprocessing')
+        return results_path, True
 
     def run_filter_quality_pipeline(self, folder_watcher: FolderWatcher) -> Optional[Run]:
         if folder_watcher.quality_dataset is None:
@@ -1182,7 +1139,7 @@ class KiveWatcher:
 
     def find_or_launch_run(self,
                            pipeline_id: int,
-                           inputs: Mapping[str, RunDataset],
+                           inputs: Mapping[str, RunDataset | Sequence[DatasetReference]],
                            run_name: str,
                            run_batch: Optional[Batch]) -> Optional[Run]:
         """ Look for a matching container run, or start a new one.
@@ -1192,39 +1149,60 @@ class KiveWatcher:
         app_url = self.get_kive_app(pipeline_id)
         app_args = self.get_kive_arguments(pipeline_id)
         run_name = trim_run_name(run_name)
+        try:
+            run_dataset_specs: list[RunCreationDataset] = []
+            for name, app_arg in app_args.items():
+                input_value = inputs[name]
+                if isinstance(input_value, dict):
+                    run_dataset_specs.append(
+                        {'argument': app_arg, 'dataset': input_value['url']})
+                else:
+                    run_dataset_specs.extend(
+                        {'argument': app_arg, 'dataset': dataset['url'], 'multi_position': position}
+                        for position, dataset in enumerate(input_value, start=1))
+        except KeyError as e:
+            raise ValueError(f"Pipeline input error: {e!r}."
+                             f" The specified app with id {pipeline_id} appears to expect a different set of inputs."
+                             f" Does the run name {run_name!r} make sense for it?") from e
+
         filters = ['name', run_name, 'app_id', pipeline_id, 'states', 'NLRSC']
-        for arg in inputs.values():
-            filters.append('input_id')
-            filters.append(arg['id'])
-
+        has_multiple = any(not isinstance(value, dict) for value in inputs.values())
+        if not has_multiple:
+            for arg in inputs.values():
+                if isinstance(arg, dict):
+                    filters.extend(('input_id', arg['id']))
+        # Thousands of collation inputs must not become a giant GET URL.
+        # Search by name/app/state, then compare exact binding identities.
         old_runs = self.session.endpoints.containerruns.filter(*filters)
-        untyped_run = self.find_name_and_permissions_match(old_runs, run_name, 'container run')
-        run: Optional[Run] = untyped_run  # type: ignore
-
-        if run:  # noqa: SIM102
-            if run['state'] == 'C':
-                run_id = run['id']
-                run_datasets: Sequence[RunCreationDataset] = self.session.endpoints.containerruns.get(
-                    f'{run_id}/dataset_list/')
-                if any(run_dataset.get('dataset_purged')
-                       for run_dataset in run_datasets):
-                    run = None
+        run: Optional[Run] = None
+        for candidate in old_runs:
+            if self.find_name_and_permissions_match([candidate], run_name, 'container run') is None:
+                continue
+            if has_multiple or candidate['state'] == 'C':
+                run_datasets = self.session.endpoints.containerruns.get(
+                    f"{candidate['id']}/dataset_list/")
+                if any(binding.get('dataset_purged') for binding in run_datasets):
+                    continue
+                if has_multiple:
+                    # input_id filtering alone cannot establish order or multiplicity.
+                    def identity(binding):
+                        return (binding['argument'], binding['dataset'],
+                                binding.get('multi_position'))
+                    actual = sorted((identity(binding) for binding in run_datasets
+                                     if binding['argument_type'] == 'I'), key=repr)
+                    expected = sorted(map(identity, run_dataset_specs), key=repr)
+                    if actual != expected:
+                        continue
+            run = candidate
+            break
         if run is None:
-            try:
-                run_datasets = [{'argument': app_arg,
-                                     'dataset': inputs[name]['url']}
-                                for name, app_arg in app_args.items()]
-            except KeyError as e:
-                raise ValueError(f"Pipeline input error: {e!r}."
-                                 f" The specified app with id {pipeline_id} appears to expect a different set of inputs."
-                                 f" Does the run name {run_name!r} make sense for it?")
             if run_batch is None:
                 raise ValueError("Run batch is required.")
             run_params = {'name': run_name,
                               'batch': run_batch['url'],
                               'groups_allowed': ALLOWED_GROUPS,
                               'app': app_url,
-                              'datasets': run_datasets}
+                              'datasets': run_dataset_specs}
             try:
                 run = self.session.endpoints.containerruns.post(json=run_params)
             except Exception as ex:
@@ -1274,28 +1252,6 @@ class KiveWatcher:
                     if other_run['id'] == run['id']:
                         other_run['datasets'] = run_datasets
                         break
-                sample_name = (sample_watcher.sample_group.names[1]
-                               if pipeline_type in (PipelineType.MIDI,
-                                                    PipelineType.MIXED_HCV_MIDI,
-                                                    PipelineType.DENOVO_MIDI)
-                               else sample_watcher.sample_group.names[0])
-                results_path = self.get_results_path(folder_watcher)
-                pipeline_group = PIPELINE_GROUPS[pipeline_type]
-                scratch_path = get_scratch_path(results_path, pipeline_group)
-                scratch_path /= trim_name(sample_name if sample_name is not None else 'unknown')
-                disk_operations.mkdir_p(scratch_path, parents=True, exist_ok=True)
-                for output_name in DOWNLOADED_RESULTS:
-                    matches = [run_dataset
-                               for run_dataset in run_datasets
-                               if (run_dataset['argument_name'] == output_name and
-                                   run_dataset['argument_type'] == 'O')]
-                    if not matches:
-                        continue
-                    filename = get_output_filename(output_name)
-                    dataset_url, = [match['dataset'] for match in matches]
-                    self.kive_retry(
-                        lambda: self.download_file(dataset_url + 'download/',  # noqa: B023
-                                                   scratch_path / filename))  # noqa: B023
 
         if is_complete:
             return None

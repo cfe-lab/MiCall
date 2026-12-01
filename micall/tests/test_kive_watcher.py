@@ -1,10 +1,7 @@
 import shutil
-import tarfile
 from gzip import GzipFile
-from io import BytesIO, StringIO
 from pathlib import Path
 from queue import Full
-from tarfile import TarInfo
 from unittest.mock import patch, ANY, Mock, call
 from zipfile import ZipFile
 import tempfile
@@ -109,14 +106,6 @@ def mock_session_download_file(file, url):
         file.write(f'{url},{i}\n'.encode())
 
 
-def mock_session_download_fasta(file, url):
-    for i in range(2):
-        file.write(f'>{url},{i}\n'.encode('UTF8'))
-        for j in range(3):
-            file.write('ACTGTCA'[i+j:].encode())
-            file.write(b'\n')
-
-
 def mock_failures(failure_count, success_callable):
     """ Simulate a number of failures, followed by successes. """
     def mocked(*args, **kwargs):
@@ -193,6 +182,7 @@ def create_mock_wait():
 def create_default_config():
     default_config = parse_args(argv=['--micall_filter_quality_pipeline_id', '42',
                                       '--micall_main_pipeline_id', '43',
+                                      '--micall_collation_pipeline_id', '44',
                                       '--micall_resistance_pipeline_id', '494'])
     yield default_config
 
@@ -289,7 +279,8 @@ def test_filter_pipeline_not_set(capsys, monkeypatch):
 
 def test_pipeline_set():
     args = parse_args(['--micall_filter_quality_pipeline_id', '402',
-                       '--micall_main_pipeline_id', '403'])
+                       '--micall_main_pipeline_id', '403',
+                       '--micall_collation_pipeline_id', '404'])
 
     assert args.micall_filter_quality_pipeline_id == 402
 
@@ -297,6 +288,7 @@ def test_pipeline_set():
 def test_pipeline_set_with_environment_variable(monkeypatch):
     monkeypatch.setenv('MICALL_FILTER_QUALITY_PIPELINE_ID', '99')
     monkeypatch.setenv('MICALL_MAIN_PIPELINE_ID', '99')
+    monkeypatch.setenv('MICALL_COLLATION_PIPELINE_ID', '99')
     args = parse_args([])
 
     assert args.micall_filter_quality_pipeline_id == 99
@@ -2188,6 +2180,7 @@ def test_launch_resistance_run(raw_data_with_two_samples, mock_open_kive, pipeli
 
 def test_launch_proviral_run(raw_data_with_two_samples, mock_open_kive):
     pipelines_config = parse_args(argv=['--micall_filter_quality_pipeline_id', '42',
+                                        '--micall_collation_pipeline_id', '44',
                                         '--denovo_main_pipeline_id', '43',
                                         '--proviral_pipeline_id', '145'])
 
@@ -2278,6 +2271,7 @@ def test_launch_proviral_run(raw_data_with_two_samples, mock_open_kive):
 def test_proviral_pipeline_chains_versions(raw_data_with_two_samples, mock_open_kive):
     """Test that proviral pipeline chains filter_quality and denovo versions."""
     pipelines_config = parse_args(argv=['--micall_filter_quality_pipeline_id', '42',
+                                        '--micall_collation_pipeline_id', '44',
                                         '--denovo_main_pipeline_id', '43',
                                         '--proviral_pipeline_id', '145'])
 
@@ -2421,13 +2415,13 @@ def test_skip_resistance_run(raw_data_with_two_samples, mock_open_kive, pipeline
          {'dataset': '/datasets/112/',
               'argument_type': 'O',
               'argument_name': 'nuc_csv'}]]  # run datasets
-    mock_session.get.return_value.json.side_effect = [
-        {'url': '/datasets/111/', 'id': 111}]
 
-    kive_watcher.poll_runs()
+    with patch.object(kive_watcher, 'run_collation_pipeline',
+                      return_value={'id': '702', 'state': 'N'}) as mock_collate:
+        kive_watcher.poll_runs()
 
     mock_session.endpoints.containerruns.post.assert_not_called()
-    assert kive_watcher.is_idle()
+    mock_collate.assert_called_once()
 
 
 def test_resistance_run_missing_input(raw_data_with_two_samples,
@@ -2816,7 +2810,6 @@ def test_fetch_run_status_filter_quality(raw_data_with_two_runs,
 def test_fetch_run_status_main(raw_data_with_two_runs,
                                mock_open_kive,
                                pipelines_config):
-    mock_session = mock_open_kive.return_value
     base_calls = (raw_data_with_two_runs /
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     folder_watcher = FolderWatcher(base_calls, None)
@@ -2826,17 +2819,16 @@ def test_fetch_run_status_main(raw_data_with_two_runs,
                      None),
                     ('V3LOOP', None)))
     mock_run = {'id': 123}
-    mock_session.endpoints.containerruns.get.side_effect = [
+    sample_watcher.runs[PipelineType.MAIN] = mock_run
+    expected_datasets = [{'argument_name': 'insertions_csv',
+                              'argument_type': 'O',
+                              'dataset': '/datasets/110/'},
+                         {'argument_name': 'nuc_csv',
+                              'argument_type': 'O',
+                              'dataset': '/datasets/111/'}]
+    mock_open_kive.return_value.endpoints.containerruns.get.side_effect = [
         {'state': 'C'},  # run state refresh
-        [{'argument_name': 'insertions_csv',
-              'argument_type': 'O',
-              'dataset': '/datasets/110/'},
-         {'argument_name': 'nuc_csv',
-              'argument_type': 'O',
-              'dataset': '/datasets/111/'}]]  # run datasets
-    expected_scratch = base_calls / "../../../Results/version_0-dev/scratch"
-    expected_insertion_path = expected_scratch / "2000A-V3LOOP_S2/insertions.csv"
-    expected_nuc_path = expected_scratch / "2000A-V3LOOP_S2/nuc.csv"
+        expected_datasets]  # run datasets
 
     kive_watcher = KiveWatcher(pipelines_config)
 
@@ -2846,17 +2838,12 @@ def test_fetch_run_status_main(raw_data_with_two_runs,
                                             [sample_watcher])
 
     assert new_run is None
-    assert expected_insertion_path.exists()
-    assert expected_nuc_path.exists()
-    assert [call(ANY, '/datasets/110/download/'),
-            call(ANY, '/datasets/111/download/')
-            ] == mock_session.download_file.call_args_list
+    assert mock_run.get('datasets') == expected_datasets
 
 
 def test_fetch_run_status_main_and_resistance(raw_data_with_two_runs,
                                               mock_open_kive,
                                               pipelines_config):
-    mock_session = mock_open_kive.return_value
     base_calls = (raw_data_with_two_runs /
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     folder_watcher = FolderWatcher(base_calls, None)
@@ -2867,18 +2854,19 @@ def test_fetch_run_status_main_and_resistance(raw_data_with_two_runs,
                     ('V3LOOP', None)))
     main_run = {'id': 123}
     resistance_run = {'id': 124}
-    mock_session.endpoints.containerruns.get.side_effect = [
+    sample_watcher.runs[PipelineType.MAIN] = main_run
+    sample_watcher.runs[PipelineType.RESISTANCE] = resistance_run
+    main_datasets = [{'argument_name': 'nuc_csv',
+                          'argument_type': 'O',
+                          'dataset': '/datasets/110/'}]
+    resistance_datasets = [{'argument_name': 'resistance_csv',
+                                'argument_type': 'O',
+                                'dataset': '/datasets/112/'}]
+    mock_open_kive.return_value.endpoints.containerruns.get.side_effect = [
         {'state': 'C'},  # main run refresh
-        [{'argument_name': 'nuc_csv',
-              'argument_type': 'O',
-              'dataset': '/datasets/110/'}],  # main run datasets
+        main_datasets,  # main run datasets
         {'state': 'C'},  # resistance run refresh
-        [{'argument_name': 'resistance_csv',
-              'argument_type': 'O',
-              'dataset': '/datasets/112/'}]]  # resistance run datasets
-    expected_scratch = base_calls / "../../../Results/version_0-dev/scratch"
-    expected_nuc_path = expected_scratch / "2000A-V3LOOP_S2/nuc.csv"
-    expected_resistance_path = expected_scratch / "2000A-V3LOOP_S2/resistance.csv"
+        resistance_datasets]  # resistance run datasets
 
     kive_watcher = KiveWatcher(pipelines_config)
 
@@ -2895,14 +2883,13 @@ def test_fetch_run_status_main_and_resistance(raw_data_with_two_runs,
 
     assert new_main_run is None
     assert new_resistance_run is None
-    assert expected_nuc_path.exists()
-    assert expected_resistance_path.exists()
+    assert main_run.get('datasets') == main_datasets
+    assert resistance_run.get('datasets') == resistance_datasets
 
 
 def test_fetch_run_status_main_and_midi(raw_data_with_hcv_pair,
                                         mock_open_kive,
                                         pipelines_config):
-    mock_session = mock_open_kive.return_value
     base_calls = (raw_data_with_hcv_pair /
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     folder_watcher = FolderWatcher(base_calls, None)
@@ -2913,18 +2900,19 @@ def test_fetch_run_status_main_and_midi(raw_data_with_hcv_pair,
                     ('HCV', 'MidHCV')))
     main_run = {'id': 123}
     midi_run = {'id': 124}
-    mock_session.endpoints.containerruns.get.side_effect = [
+    sample_watcher.runs[PipelineType.MAIN] = main_run
+    sample_watcher.runs[PipelineType.MIDI] = midi_run
+    main_datasets = [{'argument_name': 'nuc_csv',
+                          'argument_type': 'O',
+                          'dataset': '/datasets/110/'}]
+    midi_datasets = [{'argument_name': 'nuc_csv',
+                          'argument_type': 'O',
+                          'dataset': '/datasets/111/'}]
+    mock_open_kive.return_value.endpoints.containerruns.get.side_effect = [
         {'state': 'C'},  # main run refresh
-        [{'argument_name': 'nuc_csv',
-              'argument_type': 'O',
-              'dataset': '/datasets/110/'}],  # main outputs
+        main_datasets,  # main outputs
         {'state': 'C'},  # midi run refresh
-        [{'argument_name': 'nuc_csv',
-              'argument_type': 'O',
-              'dataset': '/datasets/111/'}]]  # midi outputs
-    expected_scratch = base_calls / "../../../Results/version_0-dev/scratch"
-    expected_main_nuc_path = expected_scratch / "2130A-HCV_S15/nuc.csv"
-    expected_midi_nuc_path = expected_scratch / "2130AMIDI-MidHCV_S16/nuc.csv"
+        midi_datasets]  # midi outputs
 
     kive_watcher = KiveWatcher(pipelines_config)
 
@@ -2939,8 +2927,8 @@ def test_fetch_run_status_main_and_midi(raw_data_with_hcv_pair,
 
     assert new_main_run is None
     assert new_midi_run is None
-    assert expected_main_nuc_path.exists()
-    assert expected_midi_nuc_path.exists()
+    assert main_run.get('datasets') == main_datasets
+    assert midi_run.get('datasets') == midi_datasets
 
 
 def test_fetch_run_status_session_expired(raw_data_with_two_runs,
@@ -2999,7 +2987,7 @@ def test_fetch_run_status_user_cancelled(raw_data_with_two_runs,
     assert new_run is not original_run
 
 
-def test_folder_completed(raw_data_with_two_samples, mock_open_kive, default_config):
+def test_folder_completed_triggers_collation(raw_data_with_two_samples, mock_open_kive, default_config):
     base_calls = (raw_data_with_two_samples /
                   "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
     kive_watcher = create_kive_watcher_with_main_run(
@@ -3036,233 +3024,12 @@ def test_folder_completed(raw_data_with_two_samples, mock_open_kive, default_con
         [{'dataset': '/datasets/162/',
               'argument_type': 'O',
               'argument_name': 'resistance_csv'}]]  # run datasets
-    results_path = base_calls / "../../../Results/version_0-dev"
-    scratch_path = results_path / "scratch"
-    expected_coverage_map_content = b'This is a coverage map.'
-    sample_scratch_path = scratch_path / "2110A-V3LOOP_S13"
-    sample_scratch_path.mkdir(parents=True)
-    coverage_maps_path = sample_scratch_path / "coverage_maps.tar"
-    with tarfile.open(coverage_maps_path, 'w') as coverage_maps_tar:
-        content = BytesIO(expected_coverage_map_content)
-        tar_info = TarInfo('coverage_maps/R1_coverage.txt')
-        tar_info.size = len(expected_coverage_map_content)
-        coverage_maps_tar.addfile(tar_info, content)
-    expected_coverage_map_path = (
-            results_path / "coverage_maps/2110A-V3LOOP_S13.R1_coverage.txt")
-    expected_mutations_path = results_path / "mutations.csv"
-    expected_done_path = results_path / "doneprocessing"
-    expected_all_done_path = results_path / "done_all_processing"
-    expected_resistance_path = results_path / "resistance.csv"
-    expected_resistance_content = """\
-sample,url,n
-2110A-V3LOOP_S13,/datasets/161/download/,0
-2110A-V3LOOP_S13,/datasets/161/download/,1
-2110A-V3LOOP_S13,/datasets/161/download/,2
-2120A-PR_S14,/datasets/162/download/,0
-2120A-PR_S14,/datasets/162/download/,1
-2120A-PR_S14,/datasets/162/download/,2
-"""
 
-    kive_watcher.poll_runs()
+    with patch.object(kive_watcher, 'run_collation_pipeline',
+                      return_value={'id': '702', 'state': 'N'}) as mock_collate:
+        kive_watcher.poll_runs()
 
-    assert not scratch_path.exists()
-    assert not expected_mutations_path.exists()
-    assert expected_resistance_content == expected_resistance_path.read_text()
-    assert expected_coverage_map_content == expected_coverage_map_path.read_bytes()
-    assert expected_done_path.exists()
-    assert expected_all_done_path.exists()
-    assert kive_watcher.is_idle()
-
-
-def test_folder_completed_except_denovo(raw_data_with_two_samples, mock_open_kive, default_config):
-    base_calls = (raw_data_with_two_samples /
-                  "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
-    default_config.denovo_main_pipeline_id = 495
-    kive_watcher = create_kive_watcher_with_main_run(
-        default_config,
-        base_calls,
-        SampleGroup('2110A',
-                    ('2110A-V3LOOP_S13_L001_R1_001.fastq.gz', None),
-                    ('V3LOOP', None)),
-        is_complete=True)
-    kive_watcher.app_urls[default_config.denovo_main_pipeline_id] = '/containerapps/105'
-    kive_watcher.app_args[default_config.denovo_main_pipeline_id] = {
-            'bad_cycles_csv': '/containerargs/113',
-            'fastq1': '/containerargs/114',
-            'fastq2': '/containerargs/115'}
-    folder_watcher = kive_watcher.folder_watchers[base_calls]
-    sample1_watcher, = folder_watcher.sample_watchers
-    sample2_watcher = kive_watcher.add_sample_group(
-        base_calls=base_calls,
-        sample_group=SampleGroup('2120A',
-                                 ('2120A-PR_S14_L001_R1_001.fastq.gz', None),
-                                 ('PR', None)))
-    kive_watcher.finish_folder(base_calls)
-    folder_watcher.add_run({'id': 150},
-                           PipelineType.MAIN,
-                           sample2_watcher,
-                           is_complete=True)
-    folder_watcher.add_run({'id': 151},
-                           PipelineType.DENOVO_MAIN,
-                           sample1_watcher)
-    folder_watcher.add_run({'id': 152},
-                           PipelineType.RESISTANCE,
-                           sample1_watcher)
-    folder_watcher.add_run({'id': 153},
-                           PipelineType.RESISTANCE,
-                           sample2_watcher)
-    kive_watcher.session.endpoints.containerruns.get.side_effect = [
-        {'id': 151, 'state': 'C'},  # refresh run state for denovo main
-        [{'dataset': '/datasets/161/',
-              'argument_type': 'O',
-              'argument_name': 'amino_csv'},
-         {'dataset': '/datasets/171/',
-              'argument_type': 'O',
-              'argument_name': 'nuc_csv'}],  # run datasets
-        {'id': 152, 'state': 'C'},  # refresh run state for 2110
-        [{'dataset': '/datasets/162/',
-              'argument_type': 'O',
-              'argument_name': 'resistance_csv'}],  # run datasets
-        {'id': 153, 'state': 'C'},  # refresh run state for 2120
-        [{'dataset': '/datasets/163/',
-              'argument_type': 'O',
-              'argument_name': 'resistance_csv'}]]  # run datasets
-    results_path = base_calls / "../../../Results/version_0-dev"
-    scratch_path = results_path / "scratch"
-    sample_scratch_path = scratch_path / "2110A-V3LOOP_S13"
-    sample_scratch_path.mkdir(parents=True)
-    denovo_scratch_path = results_path / "scratch_denovo" / "2110A-V3LOOP_S13"
-    expected_done_path = results_path / "doneprocessing"
-    expected_all_done_path = results_path / "done_all_processing"
-    expected_mutations_path = results_path / "mutations.csv"
-    expected_resistance_path = results_path / "resistance.csv"
-    expected_amino_path = denovo_scratch_path / "amino.csv"
-
-    kive_watcher.poll_runs()
-
-    assert not scratch_path.exists()
-    assert not expected_mutations_path.exists()
-    assert expected_resistance_path.exists()
-    assert expected_done_path.exists()
-    assert not expected_all_done_path.exists()
-    assert expected_amino_path.exists()
-    assert not kive_watcher.is_idle()
-
-
-def test_folder_completed_with_fasta(raw_data_with_two_samples, mock_open_kive, default_config):
-    base_calls = (raw_data_with_two_samples /
-                  "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
-    kive_watcher = create_kive_watcher_with_main_run(
-        default_config,
-        base_calls,
-        SampleGroup('2110A',
-                    ('2110A-V3LOOP_S13_L001_R1_001.fastq.gz', None),
-                    ('V3LOOP', None)),
-        is_complete=True)
-    mock_session = mock_open_kive.return_value
-    mock_session.download_file.side_effect = mock_session_download_fasta
-    folder_watcher = kive_watcher.folder_watchers[base_calls]
-    sample1_watcher, = folder_watcher.sample_watchers
-    sample2_watcher = kive_watcher.add_sample_group(
-        base_calls=base_calls,
-        sample_group=SampleGroup('2120A',
-                                 ('2120A-PR_S14_L001_R1_001.fastq.gz', None),
-                                 ('PR', None)))
-    kive_watcher.finish_folder(base_calls)
-    folder_watcher.add_run({'id': 150},
-                           PipelineType.MAIN,
-                           sample2_watcher,
-                           is_complete=True)
-    folder_watcher.add_run({'id': 151},
-                           PipelineType.RESISTANCE,
-                           sample1_watcher)
-    folder_watcher.add_run({'id': 152},
-                           PipelineType.RESISTANCE,
-                           sample2_watcher)
-    kive_watcher.session.endpoints.containerruns.get.side_effect = [
-        {'id': 151, 'state': 'C'},  # refresh run state for 2110
-        [{'dataset': '/datasets/161/',
-              'argument_type': 'O',
-              'argument_name': 'wg_fasta'}],  # run datasets
-        {'id': 152, 'state': 'C'},  # refresh run state for 2120
-        [{'dataset': '/datasets/162/',
-              'argument_type': 'O',
-              'argument_name': 'wg_fasta'}]]  # run datasets
-    results_path = base_calls / "../../../Results/version_0-dev"
-    scratch_path = results_path / "scratch"
-    sample_scratch_path = scratch_path / "2110A-V3LOOP_S13"
-    sample_scratch_path.mkdir(parents=True)
-    expected_fasta_path = results_path / "wg.fasta"
-    expected_fasta_content = """\
->2110A-V3LOOP_S13,/datasets/161/download/,0
-ACTGTCA
-CTGTCA
-TGTCA
->2110A-V3LOOP_S13,/datasets/161/download/,1
-CTGTCA
-TGTCA
-GTCA
->2120A-PR_S14,/datasets/162/download/,0
-ACTGTCA
-CTGTCA
-TGTCA
->2120A-PR_S14,/datasets/162/download/,1
-CTGTCA
-TGTCA
-GTCA
-"""
-
-    kive_watcher.poll_runs()
-
-    assert not scratch_path.exists()
-    assert expected_fasta_content == expected_fasta_path.read_text()
-
-
-def test_folder_completed_with_svg(raw_data_with_two_samples, mock_open_kive, default_config):
-    base_calls = (raw_data_with_two_samples /
-                  "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
-    kive_watcher = create_kive_watcher_with_main_run(
-        default_config,
-        base_calls,
-        SampleGroup('2110A',
-                    ('2110A-V3LOOP_S13_L001_R1_001.fastq.gz', None),
-                    ('V3LOOP', None)),
-        is_complete=True)
-    folder_watcher = kive_watcher.folder_watchers[base_calls]
-    sample1_watcher, = folder_watcher.sample_watchers
-    sample2_watcher = kive_watcher.add_sample_group(
-        base_calls=base_calls,
-        sample_group=SampleGroup('2120A',
-                                 ('2120A-PR_S14_L001_R1_001.fastq.gz', None),
-                                 ('PR', None)))
-    kive_watcher.finish_folder(base_calls)
-    folder_watcher.add_run({'id': 150},
-                           PipelineType.MAIN,
-                           sample2_watcher,
-                           is_complete=True)
-    folder_watcher.add_run({'id': 151},
-                           PipelineType.RESISTANCE,
-                           sample1_watcher)
-    folder_watcher.add_run({'id': 152},
-                           PipelineType.RESISTANCE,
-                           sample2_watcher)
-    kive_watcher.session.endpoints.containerruns.get.side_effect = [
-        {'id': 151, 'state': 'C'},  # refresh run state for 2110
-        [{'dataset': '/datasets/161/',
-              'argument_type': 'O',
-              'argument_name': 'alignment_svg'}],  # run datasets
-        {'id': 152, 'state': 'C'},  # refresh run state for 2120
-        [{'dataset': '/datasets/162/',
-              'argument_type': 'O',
-              'argument_name': 'alignment_svg'}]]  # run datasets
-    results_path = base_calls / "../../../Results/version_0-dev"
-    expected_alignment1_path = results_path / "alignment" / "2110A-V3LOOP_S13_alignment.svg"
-    expected_alignment2_path = results_path / "alignment" / "2120A-PR_S14_alignment.svg"
-
-    kive_watcher.poll_runs()
-
-    assert expected_alignment1_path.exists()
-    assert expected_alignment2_path.exists()
+    mock_collate.assert_called_once()
 
 
 def test_folder_not_finished(raw_data_with_two_samples, mock_open_kive, default_config):
@@ -3303,12 +3070,10 @@ def test_folder_not_finished(raw_data_with_two_samples, mock_open_kive, default_
               'argument_type': 'O',
               'argument_name': 'resistance_csv'}]]  # run datasets
     results_path = base_calls / "../../../Results/version_0-dev"
-    scratch_path = results_path / "scratch"
     expected_resistance_path = results_path / "resistance.csv"
 
     kive_watcher.poll_runs()
 
-    assert scratch_path.exists()
     assert not expected_resistance_path.exists()
 
 
@@ -3342,13 +3107,11 @@ def test_folder_not_finished_before_new_start(raw_data_with_two_runs,
                             sample1_watcher)
     folder_watcher2.quality_dataset = {'url': '/datasets/127/', 'id': 127}
     results_path = base_calls1 / "../../../Results/version_0-dev"
-    scratch_path = results_path / "scratch"
     expected_resistance_path = results_path / "resistance.csv"
 
     kive_watcher.poll_runs()
 
     assert not expected_resistance_path.exists()
-    assert scratch_path.exists()
 
 
 def test_folder_failed_quality(raw_data_with_two_samples, mock_open_kive, default_config):
@@ -3444,6 +3207,34 @@ def test_folder_failed_sample(raw_data_with_two_samples, mock_open_kive, default
 
     assert not expected_done_path.exists()
     assert expected_error_message == expected_error_path.read_text()
+
+
+def test_folder_collation_failed_does_not_mark_done_all_processing(raw_data_with_two_samples,
+                                                                   mock_open_kive,
+                                                                   default_config):
+    mock_session = mock_open_kive.return_value
+    base_calls = (raw_data_with_two_samples /
+                  "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
+    kive_watcher = KiveWatcher(default_config)
+    folder_watcher = kive_watcher.add_folder(base_calls)
+
+    folder_watcher.active_pipeline_groups.add(PipelineType.MAIN)
+    kive_watcher.loaded_folders.add(base_calls)
+    collation_key = (base_calls, PipelineType.MAIN)
+    kive_watcher.collation_runs[collation_key] = {'id': '702', 'state': 'N'}
+    mock_session.endpoints.containerruns.get.return_value = {'id': '702', 'state': 'F'}
+
+    run_path = base_calls / '../../..'
+    expected_done_all_path = run_path / 'Results/version_0-dev/done_all_processing'
+    expected_error_path = run_path / 'errorprocessing'
+
+    kive_watcher.check_completed_folders()
+
+    assert not expected_done_all_path.exists()
+    assert expected_error_path.read_text() == 'Kive collation failed for MAIN (state: F).\n'
+    assert collation_key not in kive_watcher.collation_runs
+    assert base_calls not in kive_watcher.loaded_folders
+    assert base_calls not in kive_watcher.folder_watchers
 
 
 def test_add_duplicate_sample(raw_data_with_two_samples,
@@ -3546,219 +3337,6 @@ def test_calculate_retry_wait():
                                                         attempt_count=10000)
 
 
-def test_collate_main_results(raw_data_with_two_samples, default_config, mock_open_kive):
-    run_folder = raw_data_with_two_samples / "MiSeq/runs/140101_M01234"
-    base_calls = run_folder / "Data/Intensities/BaseCalls"
-    results_path = run_folder / "Results"
-    results_path.mkdir(parents=True)
-    version_folder: Path = results_path / 'version_0-dev'
-    version_folder.mkdir()
-
-    sample1_scratch = version_folder / "scratch" / "2120A-PR_S14"
-    sample1_scratch.mkdir(parents=True)
-    (sample1_scratch / "cascade.csv").write_text("col1,col2\nval1.1,val2.1\n")
-    sample2_scratch = version_folder / "scratch" / "2110A-V3LOOP_S13"
-    sample2_scratch.mkdir(parents=True)
-    (sample2_scratch / "cascade.csv").write_text("col1,col2\nval1.2,val2.2\n")
-
-    expected_cascade_path = version_folder / "cascade.csv"
-    expected_cascade_text = "sample,col1,col2\n2120A-PR_S14,val1.1,val2.1\n2110A-V3LOOP_S13,val1.2,val2.2\n"
-    expected_done_path = version_folder / "doneprocessing"
-
-    denovo_scratch_path = version_folder / "scratch_denovo"
-    denovo_scratch_path.mkdir()
-
-    kive_watcher = KiveWatcher(default_config)
-    folder_watcher = kive_watcher.add_folder(base_calls)
-    kive_watcher.add_sample_group(
-        base_calls,
-        SampleGroup('2120A',
-                    ('2120A-PR_S14_L001_R1_001.fastq.gz', None),
-                    ('PR', None)))
-    kive_watcher.add_sample_group(
-        base_calls,
-        SampleGroup('2110A',
-                    ('2110A-V3LOOP_S13_L001_R1_001.fastq.gz', None),
-                    ('V3LOOP', None)))
-
-    kive_watcher.collate_folder(folder_watcher, PipelineType.MAIN)
-
-    cascade_text = expected_cascade_path.read_text()
-    assert cascade_text == expected_cascade_text
-    assert expected_done_path.exists()
-    assert denovo_scratch_path.exists()
-
-
-def test_collate_denovo_results(raw_data_with_two_samples, default_config, mock_open_kive):
-    run_folder = raw_data_with_two_samples / "MiSeq/runs/140101_M01234"
-    base_calls = run_folder / "Data/Intensities/BaseCalls"
-    results_path = run_folder / "Results"
-    results_path.mkdir(parents=True)
-    version_folder: Path = results_path / 'version_0-dev'
-    version_folder.mkdir()
-
-    sample1_scratch = version_folder / "scratch_denovo" / "2120A-PR_S14"
-    sample1_scratch.mkdir(parents=True)
-    (sample1_scratch / "cascade.csv").write_text("col1,col2\n")
-    sample2_scratch = version_folder / "scratch_denovo" / "2110A-V3LOOP_S13"
-    sample2_scratch.mkdir(parents=True)
-    (sample2_scratch / "cascade.csv").write_text("col1,col2\n")
-
-    expected_cascade_path = version_folder / "denovo" / "cascade.csv"
-    expected_done_path = version_folder / "denovo" / "doneprocessing"
-    proviral_path = version_folder / "denovo" / "detailed_results"
-
-    main_scratch_path = version_folder / "scratch"
-    main_scratch_path.mkdir()
-
-    kive_watcher = KiveWatcher(default_config)
-    folder_watcher = kive_watcher.add_folder(base_calls)
-    kive_watcher.add_sample_group(
-        base_calls,
-        SampleGroup('2120A',
-                    ('2120A-PR_S14_L001_R1_001.fastq.gz', None),
-                    ('PR', None)))
-    kive_watcher.add_sample_group(
-        base_calls,
-        SampleGroup('2110A',
-                    ('2110A-V3LOOP_S13_L001_R1_001.fastq.gz', None),
-                    ('V3LOOP', None)))
-
-    kive_watcher.collate_folder(folder_watcher, PipelineType.DENOVO_MAIN)
-
-    assert expected_cascade_path.exists()
-    assert expected_done_path.exists()
-    assert main_scratch_path.exists()
-    assert not proviral_path.exists()
-
-
-def test_collate_proviral_results(raw_data_with_two_samples, default_config, mock_open_kive):
-    run_folder = raw_data_with_two_samples / "MiSeq/runs/140101_M01234"
-    base_calls = run_folder / "Data/Intensities/BaseCalls"
-    results_path = run_folder / "Results"
-    results_path.mkdir(parents=True)
-    version_folder: Path = results_path / 'version_0-dev'
-    version_folder.mkdir()
-
-    sample1_scratch = version_folder / "scratch_proviral" / "2120A-PR_S14"
-    sample1_scratch.mkdir(parents=True)
-    (sample1_scratch / "outcome_summary.csv").write_text("col1,col2\nvalue1,value2\n")
-    (sample1_scratch / "table_precursor.csv").write_text("col1,col2\n")
-    sample2_scratch = version_folder / "scratch_proviral" / "2110A-V3LOOP_S13"
-    sample2_scratch.mkdir(parents=True)
-    (sample2_scratch / "outcome_summary.csv").write_text("col1,col2\nvalue3,value4\n")
-    (sample2_scratch / "table_precursor.csv").write_text("col1,col2\n")
-
-    expected_outcome_path = version_folder / "proviral" / "outcome_summary.csv"
-    expected_precursor_path = version_folder / "proviral" / "table_precursor.csv"
-    expected_outcome_text = "sample,col1,col2\n2120A-PR_S14,value1,value2\n2110A-V3LOOP_S13,value3,value4\n"
-
-    main_scratch_path = version_folder / "scratch"
-    main_scratch_path.mkdir()
-
-    kive_watcher = KiveWatcher(default_config)
-    folder_watcher = kive_watcher.add_folder(base_calls)
-    kive_watcher.add_sample_group(
-        base_calls,
-        SampleGroup('2120A',
-                    ('2120A-PR_S14_L001_R1_001.fastq.gz', None),
-                    ('PR', None)))
-    kive_watcher.add_sample_group(
-        base_calls,
-        SampleGroup('2110A',
-                    ('2110A-V3LOOP_S13_L001_R1_001.fastq.gz', None),
-                    ('V3LOOP', None)))
-
-    kive_watcher.collate_folder(folder_watcher, PipelineType.PROVIRAL)
-
-    assert expected_outcome_path.exists()
-    assert expected_precursor_path.exists()
-    outcome_text = expected_outcome_path.read_text()
-    assert outcome_text == expected_outcome_text
-
-def test_collate_mixed_hcv_results(raw_data_with_two_samples, default_config, mock_open_kive):
-    run_folder = raw_data_with_two_samples / "MiSeq/runs/140101_M01234"
-    base_calls = run_folder / "Data/Intensities/BaseCalls"
-    results_path = run_folder / "Results"
-    results_path.mkdir(parents=True)
-    version_folder: Path = results_path / 'version_0-dev'
-    version_folder.mkdir()
-
-    sample1_scratch = version_folder / "scratch_mixed_hcv" / "2120A-PR_S14"
-    sample1_scratch.mkdir(parents=True)
-    (sample1_scratch / "mixed_counts.csv").write_text("col1,col2\n")
-    sample2_scratch = version_folder / "scratch_mixed_hcv" / "2110A-V3LOOP_S13"
-    sample2_scratch.mkdir(parents=True)
-    (sample2_scratch / "mixed_counts.csv").write_text("col1,col2\n")
-
-    expected_cascade_path = version_folder / "mixed_hcv" / "mixed_counts.csv"
-    expected_done_path = version_folder / "mixed_hcv" / "doneprocessing"
-
-    kive_watcher = KiveWatcher(default_config)
-    folder_watcher = kive_watcher.add_folder(base_calls)
-    kive_watcher.add_sample_group(
-        base_calls,
-        SampleGroup('2120A',
-                    ('2120A-PR_S14_L001_R1_001.fastq.gz', None),
-                    ('PR', None)))
-    kive_watcher.add_sample_group(
-        base_calls,
-        SampleGroup('2110A',
-                    ('2110A-V3LOOP_S13_L001_R1_001.fastq.gz', None),
-                    ('V3LOOP', None)))
-
-    kive_watcher.collate_folder(folder_watcher, PipelineType.MIXED_HCV_MAIN)
-
-    assert expected_cascade_path.exists()
-    assert expected_done_path.exists()
-
-
-def test_collate_csv():
-    source1 = StringIO("""\
-a,b,c
-1,2,3
-_,-,=
-""")
-    source2 = StringIO("""\
-a,b,c
-10,20,30
-""")
-    expected_target = """\
-sample,a,b,c
-E12345,1,2,3
-E12345,_,-,=
-E22222,10,20,30
-"""
-    target = StringIO()
-
-    KiveWatcher.extract_csv(source1, target, 'E12345', source_count=0)
-    KiveWatcher.extract_csv(source2, target, 'E22222', source_count=1)
-
-    assert target.getvalue() == expected_target
-
-
-def test_collate_csv_with_sample_already_filled():
-    source1 = StringIO("""\
-sample,a,b,c
-E12345,1,2,3
-E12345,_,-,=
-""")
-    source2 = StringIO("""\
-sample,a,b,c
-E22222,10,20,30
-""")
-    expected_target = """\
-sample,a,b,c
-E12345,1,2,3
-E12345,_,-,=
-E22222,10,20,30
-"""
-    target = StringIO()
-
-    KiveWatcher.extract_csv(source1, target, 'ignored', source_count=0)
-    KiveWatcher.extract_csv(source2, target, 'ignored', source_count=1)
-
-    assert target.getvalue() == expected_target
 
 def test_launch_main_good_pipeline_id(mock_open_kive, default_config):
     _mock_session = mock_open_kive.return_value
@@ -3991,3 +3569,157 @@ class TestDiskOperationsIntegration:
             # Test rmtree with ignore_errors=True
             disk_operations.rmtree(results_path, ignore_errors=True)
             assert not results_path.exists()
+
+
+def test_run_collation_pipeline_submits_multiple_optional_inputs(raw_data_with_two_samples,
+                                                                 mock_open_kive,
+                                                                 default_config):
+    default_config.micall_collation_pipeline_id = 700
+    base_calls = (raw_data_with_two_samples /
+                  "MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls")
+    kive_watcher = KiveWatcher(default_config)
+    folder_watcher = kive_watcher.add_folder(base_calls)
+    folder_watcher.batch = {'url': '/batches/701'}
+
+    kive_watcher.add_sample_group(
+        base_calls,
+        SampleGroup('2120A',
+                    ('2120A-PR_S14_L001_R1_001.fastq.gz', None),
+                    ('PR', None)))
+    kive_watcher.add_sample_group(
+        base_calls,
+        SampleGroup('2110A',
+                    ('2110A-V3LOOP_S13_L001_R1_001.fastq.gz', None),
+                    ('V3LOOP', None)))
+
+    sample1_run = {'id': '801', 'datasets': [{'argument_type': 'O',
+                                             'argument_name': 'cascade_csv',
+                                             'dataset': '/datasets/710/'}]}
+    sample2_run = {'id': '802', 'datasets': [{'argument_type': 'O',
+                                             'argument_name': 'cascade_csv',
+                                             'dataset': '/datasets/711/'}]}
+    folder_watcher.add_run(sample1_run,
+                           PipelineType.MAIN,
+                           folder_watcher.sample_watchers[0],
+                           is_complete=True)
+    folder_watcher.add_run(sample2_run,
+                           PipelineType.MAIN,
+                           folder_watcher.sample_watchers[1],
+                           is_complete=True)
+
+    kive_watcher.app_urls[default_config.micall_collation_pipeline_id] = '/containerapps/700'
+    kive_watcher.app_args[default_config.micall_collation_pipeline_id] = {
+        'inputs': '/containerargs/7001'}
+    kive_watcher.app_argument_lists[700] = [
+        {'name': 'inputs', 'type': 'I', 'position': None, 'allow_multiple': True},
+        {'name': 'output', 'type': 'O', 'position': 1, 'allow_multiple': False},
+    ]
+
+    mock_session = kive_watcher.session
+    mock_session.endpoints.containerruns.filter.return_value = []
+    mock_session.endpoints.containerruns.post.return_value = {'id': '702', 'state': 'N'}
+    with patch.object(kive_watcher, 'find_or_upload_dataset',
+                      return_value={'url': '/datasets/799/', 'id': '799'}) as upload_manifest:
+        run = kive_watcher.run_collation_pipeline(folder_watcher, PipelineType.MAIN)
+
+    assert upload_manifest.call_args.args[0].getvalue() == (
+        b'index,sample,output_name\n'
+        b'0,2110A-V3LOOP_S13,cascade_csv\n'
+        b'1,2120A-PR_S14,cascade_csv\n')
+    mock_session.get.assert_not_called()
+    assert run is not None
+    mock_session.endpoints.containerruns.post.assert_called_once()
+    submitted_datasets = mock_session.endpoints.containerruns.post.call_args.kwargs['json']['datasets']
+    assert submitted_datasets == [
+        {'argument': '/containerargs/7001', 'dataset': '/datasets/711/', 'multi_position': 1},
+        {'argument': '/containerargs/7001', 'dataset': '/datasets/710/', 'multi_position': 2},
+        {'argument': '/containerargs/7001', 'dataset': '/datasets/799/', 'multi_position': 3},
+    ]
+
+
+@pytest.mark.parametrize('matching', [True, False])
+def test_reuse_collation_requires_exact_order_and_multiplicity(mock_open_kive, default_config, matching):
+    watcher = KiveWatcher(default_config)
+    watcher.app_urls[700] = '/apps/700/'
+    watcher.app_args[700] = {'inputs': '/args/1/'}
+    session = mock_open_kive.return_value
+    candidate = {'id': 42, 'state': 'R', 'name': 'collate', 'groups_allowed': ['Everyone']}
+    session.endpoints.containerruns.filter.return_value = [candidate]
+    values = ['/datasets/2/', '/datasets/3/', '/datasets/2/', '/datasets/4/']
+    observed = values if matching else [values[1], values[0], *values[2:]]
+    session.endpoints.containerruns.get.return_value = [
+        {'argument_type': 'I', 'argument': '/args/1/', 'dataset': url, 'multi_position': i}
+        for i, url in enumerate(observed, 1)]
+    session.endpoints.containerruns.post.return_value = {'id': 43, 'state': 'N'}
+    inputs = {'inputs': [{'id': url.split('/')[-2], 'url': url} for url in values]}
+    result = watcher.find_or_launch_run(700, inputs, 'collate', {'url': '/batches/1/'})
+    session.endpoints.containerruns.filter.assert_called_once_with(
+        'name', 'collate', 'app_id', 700, 'states', 'NLRSC')
+    if matching:
+        assert result == candidate
+        session.endpoints.containerruns.post.assert_not_called()
+    else:
+        assert result['id'] == 43
+        assert session.endpoints.containerruns.post.call_args.kwargs['json']['datasets'] == [
+            {'argument': '/args/1/', 'dataset': url, 'multi_position': i}
+            for i, url in enumerate(values, 1)]
+
+
+@pytest.mark.parametrize('group, directory', [
+    (PipelineType.MAIN, ''),
+    (PipelineType.DENOVO_MAIN, 'denovo'),
+    (PipelineType.MIXED_HCV_MAIN, 'mixed_hcv'),
+    (PipelineType.PROVIRAL, 'proviral'),
+])
+def test_collation_poll_publishes_results_and_completion(raw_data_with_two_samples, mock_open_kive,
+                                                        default_config, group, directory):
+    from io import BytesIO
+    import tarfile
+    base_calls = raw_data_with_two_samples / 'MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls'
+    watcher = KiveWatcher(default_config)
+    folder = watcher.add_folder(base_calls)
+    watcher.loaded_folders.add(base_calls)
+    folder.active_pipeline_groups.add(group)
+    watcher.collation_runs[(base_calls, group)] = {'id': 702, 'state': 'N'}
+    session = mock_open_kive.return_value
+    session.endpoints.containerruns.get.side_effect = [
+        {'id': 702, 'state': 'S'}, {'id': 702, 'state': 'C'},
+        [{'argument_type': 'O', 'argument_name': 'output', 'dataset': '/datasets/800/'}]]
+    payload = BytesIO()
+    contents = b'sample,x\nA,1\n'
+    with tarfile.open(fileobj=payload, mode='w') as archive:
+        info = tarfile.TarInfo('cascade.csv')
+        info.size = len(contents)
+        archive.addfile(info, BytesIO(contents))
+    session.download_file.side_effect = lambda f, url: f.write(payload.getvalue())
+    results = watcher.get_results_path(folder)
+    target = results / directory
+    watcher.check_completed_folders()
+    assert not (target / 'doneprocessing').exists()
+    assert not watcher.is_idle()
+    watcher.check_completed_folders()
+    assert (target / 'cascade.csv').read_bytes() == contents
+    assert (target / 'doneprocessing').exists()
+    assert (results / 'done_all_processing').exists()
+    assert watcher.is_idle()
+    assert not list(target.glob('.collation-*'))
+
+
+def test_collation_archive_cannot_create_completion_marker(raw_data_with_two_samples, mock_open_kive,
+                                                           default_config):
+    from io import BytesIO
+    import tarfile
+    base_calls = raw_data_with_two_samples / 'MiSeq/runs/140101_M01234/Data/Intensities/BaseCalls'
+    watcher = KiveWatcher(default_config)
+    folder = watcher.add_folder(base_calls)
+    session = mock_open_kive.return_value
+    session.endpoints.containerruns.get.side_effect = [
+        {'id': 702, 'state': 'C'},
+        [{'argument_type': 'O', 'argument_name': 'output', 'dataset': '/datasets/800/'}]]
+    payload = BytesIO()
+    with tarfile.open(fileobj=payload, mode='w') as archive:
+        archive.addfile(tarfile.TarInfo('doneprocessing'), BytesIO())
+    session.download_file.side_effect = lambda f, url: f.write(payload.getvalue())
+    with pytest.raises(ValueError, match='Unexpected collation archive member'):
+        watcher.poll_collation_run(folder, PipelineType.MAIN, {'id': 702, 'state': 'C'})
+    assert not (watcher.get_results_path(folder) / 'doneprocessing').exists()
