@@ -69,4 +69,5 @@ class QaiHelperSessionTest(unittest.TestCase):
             session._execute_json(fake_method, '/lab_miseq_pipelines', {'version': '0-dev'})
 
         self.assertIn("user 'bob'", str(cm.exception))
-        self.assertIn('<html><body>Start Page</body></html>', ' '.join(logs.output))
+        self.assertNotIn('<html><body>Start Page</body></html>', ' '.join(logs.output))
+        self.assertIn('non-JSON response', ' '.join(logs.output))
