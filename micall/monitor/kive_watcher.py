@@ -769,7 +769,7 @@ class KiveWatcher:
         return self.find_or_launch_run(
             self.config.micall_collation_pipeline_id,
             {
-                COLLATION_INPUT_NAME: [*input_datasets, manifest_dataset],
+                COLLATION_INPUT_NAME: [manifest_dataset, *input_datasets],
             },
             f'MiCall collation {pipeline_group.name.lower()} on {folder_watcher.run_name}',
             folder_watcher.batch)

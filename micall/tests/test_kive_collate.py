@@ -14,11 +14,11 @@ def test_parse_args_with_optional_multiple_and_separator(monkeypatch, tmp_path):
     monkeypatch.setattr(
         sys,
         'argv',
-        ['kive_collate', '--inputs', 'a.csv', 'b.csv', str(metadata_path), '--', str(output_path)])
+        ['kive_collate', '--inputs', str(metadata_path), 'a.csv', 'b.csv', '--', str(output_path)])
 
     args = kive_collate.parse_args()
 
-    assert args.inputs == [Path('a.csv'), Path('b.csv'), metadata_path]
+    assert args.inputs == [metadata_path, Path('a.csv'), Path('b.csv')]
     assert args.output == output_path
     assert not args.verbose
     assert not args.debug
@@ -33,7 +33,7 @@ def test_parse_args_with_debug_flag(monkeypatch, tmp_path):
     monkeypatch.setattr(
         sys,
         'argv',
-        ['kive_collate', '--debug', '--inputs', 'a.csv', str(metadata_path), '--', str(output_path)])
+        ['kive_collate', '--debug', '--inputs', str(metadata_path), 'a.csv', '--', str(output_path)])
 
     args = kive_collate.parse_args()
 
@@ -64,11 +64,11 @@ def test_main_collates_csv_and_fasta_from_multiple_samples(monkeypatch, tmp_path
         sys,
         'argv',
         ['kive_collate', '--inputs',
+         str(metadata_path),
          str(sample1_cascade),
          str(sample1_fasta),
          str(sample2_cascade),
          str(sample2_fasta),
-         str(metadata_path),
          '--',
          str(output_path)])
 
@@ -147,11 +147,11 @@ def test_parse_args_with_explicit_output_separator(monkeypatch, tmp_path):
     monkeypatch.setattr(
         sys,
         'argv',
-        ['kive_collate', '--inputs', 'a.csv', 'b.csv', str(metadata_path), '--', str(output_path)])
+        ['kive_collate', '--inputs', str(metadata_path), 'a.csv', 'b.csv', '--', str(output_path)])
 
     args = kive_collate.parse_args()
 
-    assert args.inputs == [Path('a.csv'), Path('b.csv'), metadata_path]
+    assert args.inputs == [metadata_path, Path('a.csv'), Path('b.csv')]
     assert args.output == output_path
 
 
@@ -179,7 +179,7 @@ def test_collate_repeated_dataset_and_new_master_output(tmp_path):
     metadata = tmp_path / 'metadata.csv'
     metadata.write_text('index,sample,output_name\n0,B,conseq_ins_csv\n1,A,conseq_ins_csv\n')
     output = tmp_path / 'output.tar'
-    kive_collate.main(['--inputs', str(data), str(data), str(metadata), '--', str(output)])
+    kive_collate.main(['--inputs', str(metadata), str(data), str(data), '--', str(output)])
     with tarfile.open(output) as archive:
         assert archive.getnames() == ['conseq_ins.csv']
         assert archive.extractfile('conseq_ins.csv').read() == b'sample,x,y\nA,1,2\nB,1,2\n'
@@ -238,3 +238,23 @@ def test_collate_archives_and_plots(tmp_path):
                      f'genome_coverage/{sample}_genome_concordance.svg',
                      f'stitcher_plots/{sample}_stitcher_plot.svg'):
             assert (results / name).read_bytes() == sample.encode()
+
+
+def test_manifest_only(tmp_path):
+    manifest = tmp_path / 'manifest.csv'
+    manifest.write_text('index,sample,output_name\n')
+    output = tmp_path / 'output.tar'
+    kive_collate.main(['--inputs', str(manifest), '--', str(output)])
+    with tarfile.open(output) as archive:
+        assert archive.getnames() == []
+
+
+def test_manifest_last_is_rejected(tmp_path):
+    manifest = tmp_path / 'manifest.csv'
+    manifest.write_text('index,sample,output_name\n0,A,cascade_csv\n')
+    data = tmp_path / 'data.csv'
+    data.write_text('x,y\n1,2\n')
+    output = tmp_path / 'output.tar'
+    with pytest.raises(ValueError, match='missing required columns'):
+        kive_collate.main(['--inputs', str(data), str(manifest), '--', str(output)])
+    assert not output.exists()

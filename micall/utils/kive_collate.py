@@ -270,7 +270,7 @@ def parse_args(args: Sequence[str] | None = None) -> argparse.Namespace:
     verbosity_group.add_argument('--quiet', action='store_true', help='Minimize output verbosity.')
     verbosity_group.add_argument('--no-verbose', action='store_true', help='Normal output verbosity.', default=True)
     parser.add_argument('--inputs', nargs='+', type=Path, required=True,
-                        help='Input run outputs followed by the metadata manifest.')
+                        help='Metadata manifest followed by input run outputs.')
     parser.add_argument('output', type=Path,
                         help='Output tar file path for collated results.')
     return parser.parse_args(args)
@@ -351,8 +351,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     configure_logging(args)
     inputs: Sequence[Path] = args.inputs
 
-    run_outputs: Sequence[Path] = inputs[:-1]
-    metadata_csv: Path = inputs[-1]
+    metadata_csv: Path = inputs[0]
+    run_outputs: Sequence[Path] = inputs[1:]
     output: Path = args.output
 
     logger.info('Starting kive collation run.')

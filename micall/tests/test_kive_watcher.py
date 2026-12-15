@@ -3631,9 +3631,9 @@ def test_run_collation_pipeline_submits_multiple_optional_inputs(raw_data_with_t
     mock_session.endpoints.containerruns.post.assert_called_once()
     submitted_datasets = mock_session.endpoints.containerruns.post.call_args.kwargs['json']['datasets']
     assert submitted_datasets == [
-        {'argument': '/containerargs/7001', 'dataset': '/datasets/711/', 'multi_position': 1},
-        {'argument': '/containerargs/7001', 'dataset': '/datasets/710/', 'multi_position': 2},
-        {'argument': '/containerargs/7001', 'dataset': '/datasets/799/', 'multi_position': 3},
+        {'argument': '/containerargs/7001', 'dataset': '/datasets/799/', 'multi_position': 1},
+        {'argument': '/containerargs/7001', 'dataset': '/datasets/711/', 'multi_position': 2},
+        {'argument': '/containerargs/7001', 'dataset': '/datasets/710/', 'multi_position': 3},
     ]
 
 

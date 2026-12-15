@@ -187,8 +187,9 @@ Server-side collation requires Kive 0.17.2 or a compatible later version.
 Set `MICALL_COLLATION_PIPELINE_ID` (or `--micall_collation_pipeline_id`) to
 the collation app ID from the same MiCall container release as your sample
 pipelines. The app must declare `KIVE_INPUTS --inputs*` and
-`KIVE_OUTPUTS output`. The watcher sends existing dataset references in
-order, followed by a metadata CSV, and downloads the resulting tar archive.
+`KIVE_OUTPUTS output`. The watcher sends the metadata CSV first, followed by existing dataset
+references in order, and downloads the resulting tar archive. Manifest indices
+are zero-based offsets into the run outputs, excluding the manifest itself.
 It writes the normal completion markers only after the archive is published
 to the results directory. Before changing a production watcher, test the
 new app and a complete multi-sample run on a staging Kive server.
