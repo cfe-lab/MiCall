@@ -1,10 +1,31 @@
 import json
 import logging
-import textwrap
 
 import requests
 
 logger = logging.getLogger('qai_helper')
+
+RETRYABLE_CLIENT_STATUS = frozenset({408, 429})
+
+
+class QaiRequestRejected(Exception):
+    """A permanent QAI request or protocol failure."""
+
+
+def is_permanent_failure(ex: Exception) -> bool:
+    return isinstance(ex, (QaiRequestRejected,
+                           requests.exceptions.MissingSchema,
+                           requests.exceptions.InvalidURL,
+                           requests.exceptions.InvalidSchema))
+
+
+def check_response(response: requests.Response, path: str) -> None:
+    if response.status_code >= 400:
+        logger.info("QAI request %s failed with status %s", path, response.status_code)
+    if (400 <= response.status_code < 500
+            and response.status_code not in RETRYABLE_CLIENT_STATUS):
+        raise QaiRequestRejected(f"QAI refused {path} with status {response.status_code}")
+    response.raise_for_status()
 
 
 class Session(requests.Session):
@@ -23,7 +44,7 @@ class Session(requests.Session):
         response = self.post(qai_path + "/account/login",
                              data={'user_login': qai_user,
                                    'user_password': password})
-        response.raise_for_status()
+        check_response(response, "/account/login")
 
     def _execute_json(self, method, path, data=None):
         """Execute a JSON request without retry logic.
@@ -40,12 +61,7 @@ class Session(requests.Session):
             data=json_data,
             headers=headers)
 
-        if response.status_code >= 400:
-            logger.info("Error response from QAI server %s", full_path)
-            logger.info("Response status: %s", response.status_code)
-            logger.info("Response body: %s", response.text)
-
-        response.raise_for_status()
+        check_response(response, path)
         if not response.text.strip():
             return None
         try:
@@ -56,9 +72,8 @@ class Session(requests.Session):
                 for redirect in response.history)
             user = getattr(self, 'qai_user', None)
             user_hint = f' for user {user!r}' if user else ''
-            logger.error('QAI response body for %s:\n%s',
-                         full_path,
-                         textwrap.indent(response.text, '    '))
+            logger.error('QAI returned a non-JSON response for %s (status %s)',
+                         path, response.status_code)
             raise RuntimeError(
                 f"QAI returned a non-JSON response{user_hint} for {full_path}: "
                 f"{response.status_code} {response.reason}."

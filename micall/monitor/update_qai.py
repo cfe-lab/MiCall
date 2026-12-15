@@ -33,6 +33,7 @@ from micall.monitor import qai_helper
 from micall.utils import sample_sheet_parser
 from micall.core.project_config import ProjectConfig, G2P_SEED_NAME
 from micall.monitor import disk_operations
+from micall.monitor.proviral_artifacts import upload_proviral
 
 logger = logging.getLogger('update_qai')
 
@@ -43,26 +44,7 @@ SLEEP_SECONDS = 60
 
 
 def retry_operation(operation, operation_name: str):
-    """Execute an operation with retry logic for both network and disk failures.
-
-    This function handles:
-    - Network failures (requests exceptions, connection errors)
-    - Disk failures (IO errors, permission errors)
-    - QAI API failures (authentication, server errors)
-    - File system issues (missing files, corrupted data)
-
-    Args:
-        operation: Callable that performs the operation
-        operation_name: Human-readable name for logging
-
-    Returns:
-        The result of the successful operation
-
-    Raises:
-        RuntimeError: If the operation keeps failing for longer than MAXIMUM_RETRY_TIME
-    """
-
-    from micall.monitor.kive_watcher import wait_for_retry
+    """Retry transient QAI and disk failures, but not permanent rejections."""
 
     attempt_count = 0
     start_time = None
@@ -72,6 +54,11 @@ def retry_operation(operation, operation_name: str):
         try:
             return operation()
         except Exception as ex:
+            if qai_helper.is_permanent_failure(ex):
+                raise
+
+            from micall.monitor.kive_watcher import wait_for_retry
+
             attempt_count += 1
             last_exception = ex
 
@@ -450,33 +437,6 @@ def upload_review_to_qai(coverage_file: TextIO, collated_counts_file: TextIO, ca
     )
 
 
-def upload_proviral_tables(session: Session, result_folder: str, run: Run) -> None:
-    proviral_file: str = os.path.join(result_folder, "proviral",
-                                 "table_precursor.csv")
-    aln_proviral_file: str = os.path.join(result_folder, "proviral",
-                                     "aligned_table_precursor.csv")
-    upload_proviral_csv(session, run['id'], proviral_file, '/proviral/create')
-    logger.info('proviral upload success!')
-    upload_proviral_csv(session, run['id'],
-                        aln_proviral_file,
-                        '/aligned_proviral/create')
-    logger.info('aligned proviral upload success!')
-
-
-def upload_proviral_csv(session: Session, run_id: str, csv_path: str, endpoint: str) -> List[object]:
-    responses: List[object] = []
-    with open(csv_path, newline='') as csvfile:
-        reader = csv.DictReader(csvfile)
-        for row in reader:
-            row['lab_miseq_run_id'] = run_id
-            response = retry_operation(
-                lambda: session.post_json(endpoint, row),  # noqa: B023
-                f"Posting proviral data to {endpoint}"
-            )
-            responses.append(response)
-    return responses
-
-
 def clean_runname(runname: str) -> str:
     try:
         rundate = datetime.strptime(runname, '%d-%b-%y')
@@ -538,6 +498,11 @@ def load_ok_sample_regions(result_folder: str) -> Set[Tuple[str, str, str]]:
     return ok_sample_regions
 
 
+def upload_inputs(result_folder: Path) -> tuple[bool, bool]:
+    return ((result_folder / 'coverage_scores.csv').is_file(),
+            (result_folder / 'proviral').is_dir())
+
+
 def process_folder(item: Tuple[Path, PipelineType], qai_server: str, qai_user: str, qai_password: str, pipeline_version: str) -> None:
     result_folder: Path
     pipeline_group: PipelineType
@@ -563,22 +528,32 @@ def process_folder(item: Tuple[Path, PipelineType], qai_server: str, qai_user: s
         retry_qai_login(session, qai_server, qai_user, qai_password, f"{result_folder}")
         run = retry_find_run(session, experiment_name)
 
-        # PROVIRAL
+        result_folder = Path(result_folder)
         if pipeline_group == PipelineType.PROVIRAL:
-            # upload_proviral_tables(session, result_folder, run)
-            pass
-        # DENOVO
-        elif pipeline_group in (PipelineType.DENOVO_MAIN,
-                                PipelineType.DENOVO_MIDI,
-                                PipelineType.DENOVO_RESISTANCE):
-            # Do nothing
-            pass
-        # REMAPPED
-        else:
-            retry_operation(
-                lambda: process_remapped(result_folder, session, run, pipeline_version),
-                f"Processing remapped data for {result_folder}"
-            )
+            upload_proviral(session, result_folder, str(run['id']), retry_operation)
+        elif pipeline_group == PipelineType.MAIN:
+            # Preserve the clinical upload even if Proviral fails, and vice versa.
+            remapped, proviral = upload_inputs(result_folder)
+            if not remapped and not proviral:
+                raise FileNotFoundError('No QAI upload inputs')
+            errors = []
+            if remapped:
+                try:
+                    retry_operation(
+                        lambda: process_remapped(result_folder, session, run, pipeline_version),
+                        f"Processing remapped data for {result_folder}"
+                    )
+                except Exception as ex:  # noqa: BLE001
+                    errors.append(ex)
+            if proviral:
+                try:
+                    upload_proviral(session, result_folder, str(run['id']), retry_operation)
+                except Exception as ex:  # noqa: BLE001
+                    errors.append(ex)
+            if len(errors) == 1:
+                raise errors[0]
+            if errors:
+                raise ExceptionGroup("QAI uploads failed", errors)
 
 
 def process_remapped(result_folder: Path, session: Session, run: Run, pipeline_version: str) -> None:
@@ -655,17 +630,12 @@ def upload_loop(qai_server: str, qai_user: str, qai_password: str, pipeline_vers
 
             for results_path in results_paths:
                 done_qai_flag = results_path / 'done_qai_upload'
-                coverage_scores = results_path / 'coverage_scores.csv'
-
-                def check_coverage_file():
-                    return coverage_scores.exists()  # noqa: B023
-
-                has_coverage_file = retry_operation(
-                    check_coverage_file,
-                    f"Checking coverage file for {results_path}",
+                has_coverage_file, has_proviral_file = retry_operation(
+                    partial(upload_inputs, results_path),
+                    f"Checking upload inputs for {results_path}",
                 )
 
-                if has_coverage_file:
+                if has_coverage_file or has_proviral_file:
                     try:
                         process_folder((results_path, PipelineType.MAIN),
                                        qai_server, qai_user, qai_password,
@@ -675,7 +645,8 @@ def upload_loop(qai_server: str, qai_user: str, qai_password: str, pipeline_vers
                         logger.error("QAI upload failed for %s", results_path, exc_info=True)  # noqa: G201
                         status = 'failed'
                 else:
-                    logger.debug("Skipping QAI upload for %s (coverage_scores.csv missing)", results_path)
+                    logger.debug("Skipping QAI upload for %s (no coverage_scores.csv "
+                                 "and no proviral directory)", results_path)
                     status = 'skipped'
 
                 def write_done_flag():
